@@ -251,6 +251,13 @@ def _available_youtube_clients() -> frozenset:
     return frozenset(YOUTUBE_PLAYER_CLIENTS)
 
 
+# Snapshot every client exposed by this installed yt-dlp build into the
+# fallback registry as well. If later runtime introspection becomes unavailable
+# (e.g. a transient import issue), the fallback still covers the installed
+# extractor's full supported set rather than silently dropping new clients.
+YOUTUBE_PLAYER_CLIENTS.update(_available_youtube_clients())
+
+
 def _safe_youtube_clients() -> list[str]:
     """Order yt-dlp YouTube player clients from most to least reliable.
 
