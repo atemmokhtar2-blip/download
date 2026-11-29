@@ -534,10 +534,31 @@ def mini_admin_owner_add_channel(channel_ref: str = Query(min_length=2, max_leng
     from database import subscription
     if not (channel_ref.startswith("@") or channel_ref.lstrip("-").isdigit()):
         raise HTTPException(status_code=400, detail="Use a public @username or numeric channel ID")
-    channel_id = subscription.add_channel(0, channel_ref, title, invite_link, user["_id"])
+    # Match the legacy owner workflow: never persist a channel until Telegram
+    # confirms that the bot can inspect membership (bot must be admin/creator).
+    chat_ref = int(channel_ref) if channel_ref.lstrip("-").isdigit() else channel_ref
+    chat = _telegram_api_call("getChat", {"chat_id": chat_ref})
+    member = _telegram_api_call("getChatMember", {"chat_id": chat_ref, "user_id": int(__import__("config.settings", fromlist=["BOT_TOKEN"]).BOT_TOKEN and _bot_identity_id())})
+    if not chat.get("ok") or not member.get("ok"):
+        raise HTTPException(status_code=400, detail="Telegram cannot access this channel; verify the channel ID and bot membership")
+    bot_status = (member.get("result") or {}).get("status")
+    if bot_status not in ("administrator", "creator"):
+        raise HTTPException(status_code=409, detail="Promote the bot to channel administrator before adding it")
+    result = chat.get("result") or {}
+    verified_title = str(result.get("title") or title)[:120]
+    verified_invite = invite_link or str(result.get("invite_link") or "")
+    if not verified_invite and result.get("username"):
+        verified_invite = "https://t.me/" + str(result["username"])
+    if not verified_invite:
+        link_result = _telegram_api_call("createChatInviteLink", {"chat_id": chat_ref, "name": "mandatory-subscription"})
+        if link_result.get("ok"):
+            verified_invite = str((link_result.get("result") or {}).get("invite_link") or "")
+    channel_id = subscription.add_channel(0, channel_ref, verified_title, verified_invite, user["_id"])
+    if not subscription.subscription_enabled():
+        subscription.set_subscription_enabled(True)
     log_admin_action(user["_id"], "mini_app_subscription_channel_add", channel_id,
-                     detail=f"channel={channel_ref[:100]}")
-    return {"ok": True, "channel_id": channel_id}
+                     detail=f"channel={channel_ref[:100]} title={verified_title[:80]}")
+    return {"ok": True, "channel_id": channel_id, "title": verified_title, "invite_link": verified_invite}
 
 
 @router.delete("/api/mini-admin/owner/subscription/channels/{channel_id}")
@@ -561,6 +582,28 @@ def mini_admin_broadcast_preview(payload: BroadcastDraftRequest,
     _broadcast_challenges[user["_id"]] = (challenge, time.time() + 180, payload.message)
     return {"challenge": challenge, "recipients": recipients,
             "message_preview": payload.message[:900], "expires_in": 180}
+
+
+
+def _telegram_api_call(method: str, params: dict) -> dict:
+    if not BOT_TOKEN:
+        return {"ok": False}
+    body = urlencode(params).encode()
+    request = Request(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=body,
+                      headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urlopen(request, timeout=12) as response:
+            return json.loads(response.read(65536).decode("utf-8"))
+    except Exception:
+        # Never log or return Telegram's exception text: it can contain a token URL.
+        return {"ok": False}
+
+
+def _bot_identity_id() -> int:
+    result = _telegram_api_call("getMe", {})
+    if not result.get("ok"):
+        raise HTTPException(status_code=503, detail="Bot identity check failed")
+    return int(result["result"]["id"])
 
 
 def _telegram_send_message(chat_id: int, message: str) -> bool:
