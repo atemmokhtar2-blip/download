@@ -436,7 +436,9 @@ def mini_admin_owner_referrals(user: dict = Depends(require_owner)):
 
 @router.post("/api/mini-admin/owner/referrals/target")
 def mini_admin_owner_referral_target(target: int = Query(gt=0, le=100000),
-        user: dict = Depends(require_owner)):
+        confirm: bool = Query(default=False), user: dict = Depends(require_owner)):
+    if not confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
     old = referral.get_effective_target()
     referral.set_target_override(target)
