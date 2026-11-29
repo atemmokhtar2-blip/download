@@ -839,3 +839,23 @@ async def mini_admin_announce_update(payload: BroadcastDraftRequest,
     log_admin_action(user["_id"], "mini_app_update_announcement",
                      detail=f"total={len(recipients)} success={success} failed={failed}")
     return {"ok": True, "total": len(recipients), "success": success, "failed": failed}
+
+
+@router.get("/api/mini-admin/owner/subscription/test")
+def mini_admin_owner_subscription_test(user: dict = Depends(require_owner)):
+    from database import subscription
+    from config.settings import OWNER_ID
+    bot_id = _bot_identity_id()
+    checks = []
+    for channel in subscription.list_channels(0, enabled_only=True):
+        ref = str(channel.get("channel_ref") or "")
+        chat_ref = int(ref) if ref.lstrip("-").isdigit() else ref
+        bot_member = _telegram_api_call("getChatMember", {"chat_id": chat_ref, "user_id": bot_id})
+        owner_member = _telegram_api_call("getChatMember", {"chat_id": chat_ref, "user_id": int(OWNER_ID)})
+        bot_status = (bot_member.get("result") or {}).get("status") if bot_member.get("ok") else "error"
+        owner_status = (owner_member.get("result") or {}).get("status") if owner_member.get("ok") else "error"
+        checks.append({"channel": ref, "bot_status": bot_status, "owner_status": owner_status,
+                       "ok": bot_status in ("administrator", "creator")})
+    log_admin_action(user["_id"], "mini_app_subscription_test",
+                     detail=f"channels={len(checks)} healthy={sum(bool(x['ok']) for x in checks)}")
+    return {"enabled": subscription.subscription_enabled(), "checks": checks}
