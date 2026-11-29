@@ -193,3 +193,410 @@ def mini_admin_unban(target_id: int, user: dict = Depends(require_permission("ad
     unban_user(target_id)
     log_admin_action(user["_id"], "mini_app_unban_user", target_id, "Telegram Mini App")
     return {"ok": True, "user_id": target_id, "is_banned": False}
+
+
+# ---------------------------------------------------------------------------
+# Full admin/owner Mini App API — parity with the legacy Telegram panels.
+# Every mutation is authenticated here, re-authorized on every request, and
+# recorded in the append-only admin audit trail.
+# ---------------------------------------------------------------------------
+import asyncio
+import secrets
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from middlewares.auth import is_owner
+
+_broadcast_challenges: dict[int, tuple[str, float, str]] = {}
+_last_broadcast_at: dict[int, float] = {}
+
+
+def require_owner(user: dict = Depends(require_admin)) -> dict:
+    if not is_owner(user["_id"]):
+        try:
+            log_admin_action(user["_id"], "mini_app_owner_denied", detail="owner-only API")
+        except Exception:
+            pass
+        raise HTTPException(status_code=403, detail="Owner access required")
+    return user
+
+
+class SupportReplyRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1900)
+
+
+class RoleGrantRequest(BaseModel):
+    user_id: int = Field(gt=0)
+    role: str = Field(min_length=1, max_length=40)
+
+
+class CodeCreateRequest(BaseModel):
+    plan: str = Field(pattern="^(basic|pro)$")
+    runtime_days: int = Field(ge=1, le=365)
+    max_uses: int = Field(ge=1, le=50)
+    valid_days: int = Field(default=1, ge=1, le=365)
+    valid_hours: int | None = Field(default=None, ge=1, le=8760)
+    targeted_user_id: int | None = Field(default=None, gt=0)
+    note: str = Field(default="", max_length=200)
+
+
+class BroadcastDraftRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=3500)
+
+
+class BroadcastSendRequest(BroadcastDraftRequest):
+    challenge: str = Field(min_length=20, max_length=100)
+
+
+def _safe_admin_rows(rows):
+    return [{k: (str(v)[:300] if isinstance(v, str) else v)
+             for k, v in dict(row).items()
+             if k not in {"token", "encrypted_token", "bot_token", "secret"}}
+            for row in rows]
+
+
+@router.get("/api/mini-admin/health")
+def mini_admin_health(user: dict = Depends(require_admin)):
+    from services.runtime_diagnostics import collect_runtime_diagnostics
+    checks = collect_runtime_diagnostics()
+    return {"checks": checks,
+            "summary": {"failed": sum(x["status"] == "fail" for x in checks),
+                        "warnings": sum(x["status"] == "warn" for x in checks)}}
+
+
+@router.get("/api/mini-admin/audit")
+def mini_admin_audit(limit: int = Query(default=50, ge=1, le=100),
+                     user: dict = Depends(require_admin)):
+    return {"items": _safe_admin_rows(get_admin_audit(limit))}
+
+
+@router.get("/api/mini-admin/security")
+def mini_admin_security(user: dict = Depends(require_permission("admin.view"))):
+    from services.callback_audit import audit_callbacks
+    report = audit_callbacks()
+    try:
+        stats = __import__("database.admin_audit", fromlist=["get_admin_audit_stats"]).get_admin_audit_stats()
+    except Exception:
+        stats = {"total": 0, "actions": {}}
+    return {"callbacks": report, "audit": stats}
+
+
+@router.get("/api/mini-admin/engines")
+def mini_admin_engines(user: dict = Depends(require_admin)):
+    from services.engines import list_engines
+    from services.engine_maintenance import get_ytdlp_version
+    return {"engines": list_engines(), "ytdlp_version": get_ytdlp_version()}
+
+
+@router.post("/api/mini-admin/engines/update")
+async def mini_admin_update_engine(user: dict = Depends(require_permission("admin.engine"))):
+    from services.engine_maintenance import update_ytdlp
+    result = await asyncio.to_thread(update_ytdlp)
+    # pip output may contain environment details; return bounded diagnostics only.
+    safe = {"ok": bool(result.get("ok")), "before": result.get("before"),
+            "after": result.get("after"),
+            "stderr": str(result.get("stderr") or "")[-1200:]}
+    log_admin_action(user["_id"], "mini_app_update_ytdlp",
+                     detail=f"ok={safe['ok']} before={safe['before']} after={safe['after']}")
+    return safe
+
+
+@router.get("/api/mini-admin/maintenance")
+def mini_admin_maintenance(user: dict = Depends(require_admin)):
+    from utils.maintenance import is_maintenance_mode
+    return {"enabled": is_maintenance_mode()}
+
+
+@router.post("/api/mini-admin/maintenance")
+def mini_admin_set_maintenance(enabled: bool,
+        user: dict = Depends(require_permission("admin.maintenance"))):
+    from utils.maintenance import set_maintenance_mode
+    set_maintenance_mode(enabled)
+    log_admin_action(user["_id"], "mini_app_maintenance", detail=f"enabled={enabled}")
+    return {"ok": True, "enabled": enabled}
+
+
+@router.get("/api/mini-admin/support")
+def mini_admin_support(status: str = Query(default="open", pattern="^(all|open|answered|closed)$"),
+                       limit: int = Query(default=30, ge=1, le=100),
+                       user: dict = Depends(require_permission("admin.support"))):
+    from database import support
+    return {"items": _safe_admin_rows(support.list_tickets(None if status == "all" else status, limit)),
+            "counts": {s: support.count_tickets(s) for s in ("open", "answered", "closed")}}
+
+
+@router.get("/api/mini-admin/support/{ticket_id}")
+def mini_admin_support_detail(ticket_id: int,
+        user: dict = Depends(require_permission("admin.support"))):
+    from database import support
+    ticket = support.get_ticket(ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    return {"ticket": _safe_admin_rows([ticket])[0],
+            "messages": _safe_admin_rows(support.get_messages(ticket_id, 50))}
+
+
+@router.post("/api/mini-admin/support/{ticket_id}/reply")
+async def mini_admin_support_reply(ticket_id: int, payload: SupportReplyRequest,
+        user: dict = Depends(require_permission("admin.support"))):
+    from database import support
+    ticket = support.get_ticket(ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    support.add_admin_reply(ticket_id, payload.message)
+    log_admin_action(user["_id"], "mini_app_support_reply", int(ticket["user_id"]),
+                     detail=f"ticket={ticket.get('ticket_no','')}")
+    # Best-effort user notification through Telegram Bot API; never log URL/token.
+    try:
+        await asyncio.to_thread(_telegram_send_message, int(ticket["user_id"]),
+                                "🛟 رد جديد من فريق الدعم:\n\n" + payload.message)
+    except Exception:
+        logger.warning("Mini App support notification failed ticket_id=%s", ticket_id)
+    return {"ok": True}
+
+
+@router.post("/api/mini-admin/support/{ticket_id}/close")
+def mini_admin_support_close(ticket_id: int,
+        user: dict = Depends(require_permission("admin.support"))):
+    from database import support
+    if not support.get_ticket(ticket_id):
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    support.close_ticket(ticket_id)
+    log_admin_action(user["_id"], "mini_app_support_close", ticket_id, "ticket closed")
+    return {"ok": True, "status": "closed"}
+
+
+@router.post("/api/mini-admin/support/{ticket_id}/reopen")
+def mini_admin_support_reopen(ticket_id: int,
+        user: dict = Depends(require_permission("admin.support"))):
+    from database import support
+    if not support.get_ticket(ticket_id):
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    support.reopen_ticket(ticket_id)
+    log_admin_action(user["_id"], "mini_app_support_reopen", ticket_id, "ticket reopened")
+    return {"ok": True, "status": "open"}
+
+
+@router.get("/api/mini-admin/owner/overview")
+def mini_admin_owner_overview(user: dict = Depends(require_owner)):
+    from services import referral
+    from database.bot_settings import list_extra_admins
+    return {"network": referral.get_network_overview(),
+            "instances": _safe_admin_rows(referral.list_all_instances(100)),
+            "staff_count": len(list_extra_admins())}
+
+
+@router.get("/api/mini-admin/owner/referrals")
+def mini_admin_owner_referrals(user: dict = Depends(require_owner)):
+    from services import referral
+    return {"overview": referral.get_network_overview(),
+            "top": _safe_admin_rows(referral.get_top_referrers(30)),
+            "target": referral.get_effective_target()}
+
+
+@router.post("/api/mini-admin/owner/referrals/target")
+def mini_admin_owner_referral_target(target: int = Query(gt=0, le=100000),
+        user: dict = Depends(require_owner)):
+    from services import referral
+    old = referral.get_effective_target()
+    referral.set_target_override(target)
+    log_admin_action(user["_id"], "mini_app_referral_target",
+                     detail=f"old={old} new={target}")
+    return {"ok": True, "previous": old, "target": target}
+
+
+@router.get("/api/mini-admin/owner/instances")
+def mini_admin_owner_instances(user: dict = Depends(require_owner)):
+    from services import referral
+    # Never expose encrypted or plaintext bot credentials to the browser.
+    return {"items": _safe_admin_rows(referral.list_all_instances(100))}
+
+
+@router.get("/api/mini-admin/owner/codes")
+def mini_admin_owner_codes(status: str = Query(default="all",
+        pattern="^(all|active|exhausted|expired|revoked)$"),
+        limit: int = Query(default=30, ge=1, le=100),
+        user: dict = Depends(require_owner)):
+    from services import redemption
+    return {"counts": redemption.code_status_counts(),
+            "items": _safe_admin_rows(redemption.list_codes(limit, None if status == "all" else status))}
+
+
+@router.get("/api/mini-admin/owner/codes/{code_id}")
+def mini_admin_owner_code_detail(code_id: int,
+        user: dict = Depends(require_owner)):
+    from services import redemption
+    code = redemption.get_code(code_id)
+    if not code:
+        raise HTTPException(status_code=404, detail="Code not found")
+    # Full code value is intentionally never returned by a read endpoint.
+    safe = {k: v for k, v in code.items() if k not in {"code", "token", "encrypted_token"}}
+    return {"code": safe, "uses": _safe_admin_rows(redemption.code_uses(code_id, 50)),
+            "audit": _safe_admin_rows(redemption.code_audit_trail(code_id, 50))}
+
+
+@router.post("/api/mini-admin/owner/codes")
+def mini_admin_owner_create_code(payload: CodeCreateRequest,
+        user: dict = Depends(require_owner)):
+    from services import redemption
+    result = redemption.create_code(
+        plan=payload.plan, runtime_days=payload.runtime_days,
+        max_uses=payload.max_uses, valid_days=payload.valid_days,
+        valid_hours=payload.valid_hours, targeted_user_id=payload.targeted_user_id,
+        note=payload.note, created_by=user["_id"])
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("reason", "Code creation failed"))
+    log_admin_action(user["_id"], "mini_app_code_create",
+                     int(result.get("code_id") or 0), detail=f"plan={payload.plan}")
+    # Creation returns the full code exactly once, to the authenticated owner.
+    return {"ok": True, "code": result.get("code"), "code_id": result.get("code_id")}
+
+
+@router.post("/api/mini-admin/owner/codes/{code_id}/revoke")
+def mini_admin_owner_revoke_code(code_id: int,
+        user: dict = Depends(require_owner)):
+    from services import redemption
+    code = redemption.get_code(code_id)
+    if not code:
+        raise HTTPException(status_code=404, detail="Code not found")
+    ok, reason = redemption.revoke_code(code_id, by_owner=user["_id"])
+    if not ok:
+        raise HTTPException(status_code=409, detail=str(reason))
+    log_admin_action(user["_id"], "mini_app_code_revoke", code_id, "owner revoked code")
+    return {"ok": True}
+
+
+@router.get("/api/mini-admin/owner/staff")
+def mini_admin_owner_staff(user: dict = Depends(require_owner)):
+    from database.bot_settings import list_extra_admins
+    from services.rbac import ROLE_DEFS, GRANTABLE_ROLES
+    return {"items": list_extra_admins(),
+            "roles": [{"id": key, "label": value["label"], "description": value["desc"]}
+                      for key, value in ROLE_DEFS.items() if key in GRANTABLE_ROLES]}
+
+
+@router.post("/api/mini-admin/owner/staff")
+def mini_admin_owner_grant_staff(payload: RoleGrantRequest,
+        user: dict = Depends(require_owner)):
+    from database.bot_settings import add_extra_admin
+    from services.rbac import GRANTABLE_ROLES
+    if payload.role not in GRANTABLE_ROLES:
+        raise HTTPException(status_code=400, detail="Role cannot be granted")
+    if payload.user_id == user["_id"] or is_admin(payload.user_id):
+        raise HTTPException(status_code=409, detail="Environment admins and owner are immutable")
+    add_extra_admin(payload.user_id, payload.role, granted_by=user["_id"])
+    log_admin_action(user["_id"], "mini_app_staff_grant", payload.user_id,
+                     detail=f"role={payload.role}")
+    return {"ok": True}
+
+
+@router.delete("/api/mini-admin/owner/staff/{target_id}")
+def mini_admin_owner_revoke_staff(target_id: int,
+        user: dict = Depends(require_owner)):
+    from database.bot_settings import remove_extra_admin
+    if target_id <= 0 or target_id == user["_id"] or is_admin(target_id):
+        raise HTTPException(status_code=409, detail="Target is immutable")
+    remove_extra_admin(target_id)
+    log_admin_action(user["_id"], "mini_app_staff_revoke", target_id, "owner revoked staff")
+    return {"ok": True}
+
+
+@router.get("/api/mini-admin/owner/subscription")
+def mini_admin_owner_subscription(user: dict = Depends(require_owner)):
+    from database import subscription
+    return {"enabled": subscription.subscription_enabled(),
+            "channels": _safe_admin_rows(subscription.list_channels(0))}
+
+
+@router.post("/api/mini-admin/owner/subscription/toggle")
+def mini_admin_owner_subscription_toggle(enabled: bool = Query(...),
+        user: dict = Depends(require_owner)):
+    from database import subscription
+    subscription.set_subscription_enabled(enabled)
+    log_admin_action(user["_id"], "mini_app_subscription_toggle",
+                     detail=f"enabled={enabled}")
+    return {"ok": True, "enabled": enabled}
+
+
+@router.post("/api/mini-admin/owner/subscription/channels")
+def mini_admin_owner_add_channel(channel_ref: str = Query(min_length=2, max_length=120),
+        title: str = Query(default="", max_length=120),
+        invite_link: str = Query(default="", max_length=300),
+        user: dict = Depends(require_owner)):
+    from database import subscription
+    if not (channel_ref.startswith("@") or channel_ref.lstrip("-").isdigit()):
+        raise HTTPException(status_code=400, detail="Use a public @username or numeric channel ID")
+    channel_id = subscription.add_channel(0, channel_ref, title, invite_link, user["_id"])
+    log_admin_action(user["_id"], "mini_app_subscription_channel_add", channel_id,
+                     detail=f"channel={channel_ref[:100]}")
+    return {"ok": True, "channel_id": channel_id}
+
+
+@router.delete("/api/mini-admin/owner/subscription/channels/{channel_id}")
+def mini_admin_owner_delete_channel(channel_id: int,
+        user: dict = Depends(require_owner)):
+    from database import subscription
+    channel = subscription.get_channel(channel_id)
+    if not channel or int(channel.get("instance_id") or 0) != 0:
+        raise HTTPException(status_code=404, detail="Main-bot channel not found")
+    subscription.remove_channel(channel_id)
+    log_admin_action(user["_id"], "mini_app_subscription_channel_remove", channel_id)
+    return {"ok": True}
+
+
+@router.post("/api/mini-admin/broadcast/preview")
+def mini_admin_broadcast_preview(payload: BroadcastDraftRequest,
+        user: dict = Depends(require_owner)):
+    from database.users import get_all_user_ids
+    recipients = len(get_all_user_ids())
+    challenge = secrets.token_urlsafe(24)
+    _broadcast_challenges[user["_id"]] = (challenge, time.time() + 180, payload.message)
+    return {"challenge": challenge, "recipients": recipients,
+            "message_preview": payload.message[:900], "expires_in": 180}
+
+
+def _telegram_send_message(chat_id: int, message: str) -> bool:
+    if not BOT_TOKEN:
+        return False
+    body = urlencode({"chat_id": str(chat_id), "text": message, "disable_web_page_preview": "true"}).encode()
+    req = Request(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", data=body,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urlopen(req, timeout=12) as response:
+            data = json.loads(response.read(65536).decode("utf-8"))
+        return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
+@router.post("/api/mini-admin/broadcast/send")
+async def mini_admin_broadcast_send(payload: BroadcastSendRequest,
+        user: dict = Depends(require_owner)):
+    from database.users import get_all_user_ids
+    from database.broadcast import log_broadcast
+    now = time.time()
+    if now - _last_broadcast_at.get(user["_id"], 0) < 60:
+        raise HTTPException(status_code=429, detail="Wait before sending another broadcast")
+    pending = _broadcast_challenges.get(user["_id"])
+    if not pending or pending[0] != payload.challenge or pending[1] < now or pending[2] != payload.message:
+        raise HTTPException(status_code=409, detail="Broadcast confirmation expired; preview again")
+    _broadcast_challenges.pop(user["_id"], None)
+    _last_broadcast_at[user["_id"]] = now
+    recipients = get_all_user_ids()
+    success = failed = 0
+    for target_id in recipients:
+        if await asyncio.to_thread(_telegram_send_message, int(target_id), payload.message):
+            success += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.04)
+    log_broadcast(user["_id"], payload.message, len(recipients), success, failed)
+    log_admin_action(user["_id"], "mini_app_broadcast", detail=f"total={len(recipients)} success={success} failed={failed}")
+    return {"ok": True, "total": len(recipients), "success": success, "failed": failed}
+
+
+@router.get("/api/mini-admin/broadcast/history")
+def mini_admin_broadcast_history(user: dict = Depends(require_owner)):
+    from database.broadcast import get_broadcast_history
+    return {"items": _safe_admin_rows(get_broadcast_history(30))}
