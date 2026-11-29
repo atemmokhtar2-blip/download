@@ -109,7 +109,14 @@ def mini_admin_me(user: dict = Depends(require_admin)):
         "id": user["_id"],
         "first_name": str(user.get("first_name", ""))[:80],
         "username": str(user.get("username", ""))[:80],
-        "permissions": {"users": has_perm(user["_id"], "admin.users")},
+        "permissions": {
+            "users": has_perm(user["_id"], "admin.users"),
+            "support": has_perm(user["_id"], "admin.support"),
+            "engine": has_perm(user["_id"], "admin.engine"),
+            "maintenance": has_perm(user["_id"], "admin.maintenance"),
+            "network": has_perm(user["_id"], "admin.network"),
+            "owner": is_owner(user["_id"]),
+        },
     }
 
 
@@ -600,3 +607,127 @@ async def mini_admin_broadcast_send(payload: BroadcastSendRequest,
 def mini_admin_broadcast_history(user: dict = Depends(require_owner)):
     from database.broadcast import get_broadcast_history
     return {"items": _safe_admin_rows(get_broadcast_history(30))}
+
+
+class ConfirmRequest(BaseModel):
+    confirm: bool = False
+
+
+@router.post("/api/mini-admin/owner/instances/{instance_id}/stop")
+async def mini_admin_owner_stop_instance(instance_id: int, payload: ConfirmRequest,
+        user: dict = Depends(require_owner)):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    from services import referral
+    from services.instance_manager import stop_instance
+    inst = referral.get_instance(instance_id)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instance not found")
+    await stop_instance(instance_id)
+    referral.set_instance_status(instance_id, "disabled")
+    referral.log_activation(inst.get("owner_id"), instance_id, "instance_disabled_by_owner", "Mini App")
+    log_admin_action(user["_id"], "mini_app_instance_stop", instance_id,
+                     detail=f"owner={inst.get('owner_id')}")
+    return {"ok": True, "status": "disabled"}
+
+
+@router.post("/api/mini-admin/owner/instances/{instance_id}/start")
+async def mini_admin_owner_start_instance(instance_id: int, payload: ConfirmRequest,
+        user: dict = Depends(require_owner)):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    from services import referral
+    from services.instance_manager import spawn_instance
+    inst = referral.get_instance(instance_id)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instance not found")
+    ok = await spawn_instance(inst)
+    fresh = referral.get_instance(instance_id) or {}
+    status = "expired" if fresh.get("status") == "expired" else ("active" if ok else "error")
+    referral.set_instance_status(instance_id, status)
+    referral.log_activation(inst.get("owner_id"), instance_id, "instance_started_by_owner",
+                            f"ok={ok} status={status}")
+    log_admin_action(user["_id"], "mini_app_instance_start", instance_id,
+                     detail=f"ok={ok} status={status}")
+    return {"ok": bool(ok), "status": status}
+
+
+@router.post("/api/mini-admin/owner/instances/{instance_id}/extend")
+async def mini_admin_owner_extend_instance(instance_id: int, payload: ConfirmRequest,
+        user: dict = Depends(require_owner)):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    from services import referral
+    from services.instance_manager import spawn_instance
+    inst = referral.get_instance(instance_id)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instance not found")
+    expiry = referral.extend_instance(instance_id)
+    restarted = False
+    if inst.get("status") in ("expired", "disabled", "error"):
+        restarted = await spawn_instance(referral.get_instance(instance_id) or inst)
+        referral.set_instance_status(instance_id, "active" if restarted else "error")
+    referral.log_activation(inst.get("owner_id"), instance_id, "instance_renewed_by_owner",
+                            f"expires_at={expiry} restarted={restarted}")
+    log_admin_action(user["_id"], "mini_app_instance_extend", instance_id,
+                     detail=f"expires={expiry} restarted={restarted}")
+    return {"ok": True, "expires_at": str(expiry), "restarted": restarted}
+
+
+@router.post("/api/mini-admin/owner/instances/{instance_id}/switch-plan")
+async def mini_admin_owner_switch_instance_plan(instance_id: int, payload: ConfirmRequest,
+        user: dict = Depends(require_owner)):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    from services import referral
+    inst = referral.get_instance(instance_id)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instance not found")
+    plan = "basic" if (inst.get("plan") or "basic") == "pro" else "pro"
+    expiry = referral.set_instance_plan(instance_id, plan)
+    log_admin_action(user["_id"], "mini_app_instance_plan", instance_id,
+                     detail=f"plan={plan} expires={expiry}")
+    return {"ok": True, "plan": plan, "expires_at": str(expiry)}
+
+
+@router.delete("/api/mini-admin/owner/instances/{instance_id}")
+async def mini_admin_owner_delete_instance(instance_id: int, confirm: bool = Query(default=False),
+        user: dict = Depends(require_owner)):
+    if not confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    from services import referral
+    from services.instance_manager import stop_instance
+    inst = referral.get_instance(instance_id)
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instance not found")
+    try:
+        await stop_instance(instance_id)
+    except Exception:
+        logger.warning("Instance stop failed before owner deletion instance_id=%s", instance_id)
+    counts = referral.delete_instance_hard(instance_id)
+    log_admin_action(user["_id"], "mini_app_instance_delete", instance_id,
+                     detail=f"owner={inst.get('owner_id')} counts={counts}")
+    return {"ok": True, "deleted": counts}
+
+
+@router.post("/api/mini-admin/owner/cleanup")
+def mini_admin_owner_cleanup(payload: ConfirmRequest,
+        user: dict = Depends(require_owner)):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    import os
+    from config.settings import TEMP_DIR
+    now = time.time()
+    removed = freed = 0
+    for name in os.listdir(TEMP_DIR):
+        path = os.path.join(TEMP_DIR, name)
+        try:
+            if os.path.isfile(path) and now - os.path.getmtime(path) > 3600:
+                freed += os.path.getsize(path)
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    log_admin_action(user["_id"], "mini_app_owner_cleanup",
+                     detail=f"removed={removed} freed={freed}")
+    return {"ok": True, "removed": removed, "freed_bytes": freed}
