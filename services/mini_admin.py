@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -67,7 +67,7 @@ def validate_telegram_init_data(init_data: str, bot_token: str, *, now: int | No
     return user
 
 
-def require_admin(authorization: str | None = Header(default=None, alias="Authorization")) -> dict:
+def require_admin(authorization: str | None = Header(default=None, alias="Authorization"), origin: str | None = Header(default=None, alias="Origin")) -> dict:
     if not BOT_TOKEN:
         raise HTTPException(status_code=503, detail="Telegram bot authentication is not configured")
     if not authorization or not authorization.startswith("tma "):
@@ -259,7 +259,7 @@ class BroadcastSendRequest(BroadcastDraftRequest):
 def _safe_admin_rows(rows):
     return [{k: (str(v)[:300] if isinstance(v, str) else v)
              for k, v in dict(row).items()
-             if k not in {"token", "encrypted_token", "bot_token", "secret"}}
+             if not any(part in k.lower() for part in ("token", "secret", "code"))}
             for row in rows]
 
 
