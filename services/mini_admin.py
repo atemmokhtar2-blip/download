@@ -168,8 +168,8 @@ def mini_admin_users(
             "join_date": row.get("join_date"),
             "last_seen": row.get("last_seen"),
             "downloads": int(row.get("downloads") or 0),
-        } for row in rows[:limit]]
-        return {"items": safe_rows, "total": total, "offset": 0, "limit": limit}
+        } for row in rows[offset:offset + limit]]
+        return {"items": safe_rows, "total": total, "offset": offset, "limit": limit}
     return {
         "items": get_users_page(offset=offset, limit=limit, status=None if status == "all" else status),
         "total": count_users(None if status == "all" else status),
