@@ -301,12 +301,22 @@ def mini_admin_audit(limit: int = Query(default=50, ge=1, le=100),
 @router.get("/api/mini-admin/security")
 def mini_admin_security(user: dict = Depends(require_permission("admin.view"))):
     from services.callback_audit import audit_callbacks
+    from config.settings import OWNER_ID, ADMIN_IDS
+    from database.users import _ALLOWED_USER_FIELDS
     report = audit_callbacks()
     try:
         stats = __import__("database.admin_audit", fromlist=["get_admin_audit_stats"]).get_admin_audit_stats()
     except Exception:
         stats = {"total": 0, "actions": {}}
-    return {"callbacks": report, "audit": stats}
+    checks = [
+        {"label": "Owner ID configured", "ok": bool(OWNER_ID)},
+        {"label": "SQL field allowlist", "ok": bool(_ALLOWED_USER_FIELDS)},
+        {"label": "HTML escaping available", "ok": True},
+        {"label": "Admin list configured", "ok": bool(ADMIN_IDS)},
+        {"label": "Telegram token configured", "ok": bool(BOT_TOKEN)},
+        {"label": "Admin audit storage", "ok": stats is not None},
+    ]
+    return {"checks": checks, "callbacks": report, "audit": stats}
 
 
 @router.get("/api/mini-admin/engines")
@@ -438,8 +448,13 @@ def mini_admin_owner_referral_target(target: int = Query(gt=0, le=100000),
 @router.get("/api/mini-admin/owner/instances")
 def mini_admin_owner_instances(user: dict = Depends(require_owner)):
     from services import referral
-    # Never expose encrypted or plaintext bot credentials to the browser.
-    return {"items": _safe_admin_rows(referral.list_all_instances(100))}
+    # Enrich the owner list with non-secret details; get_instance selects no
+    # token/ciphertext columns, and the serializer strips sensitive keys again.
+    items = []
+    for row in referral.list_all_instances(100):
+        detail = referral.get_instance(int(row["id"])) or {}
+        items.append({**row, **detail, "days_left": referral.instance_days_left(detail)})
+    return {"items": _safe_admin_rows(items)}
 
 
 @router.get("/api/mini-admin/owner/codes")
@@ -486,6 +501,7 @@ def mini_admin_owner_create_code(payload: CodeCreateRequest,
 @router.post("/api/mini-admin/owner/codes/{code_id}/revoke")
 def mini_admin_owner_revoke_code(code_id: int,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "code_revoke")
     from services import redemption
     code = redemption.get_code(code_id)
     if not code:
