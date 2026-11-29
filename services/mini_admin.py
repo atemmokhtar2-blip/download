@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from config.settings import BOT_TOKEN
@@ -909,3 +909,22 @@ def mini_admin_owner_subscription_test(user: dict = Depends(require_owner)):
     log_admin_action(user["_id"], "mini_app_subscription_test",
                      detail=f"channels={len(checks)} healthy={sum(bool(x['ok']) for x in checks)}")
     return {"enabled": subscription.subscription_enabled(), "checks": checks}
+
+
+@router.get("/api/mini-admin/owner/users/export")
+def mini_admin_owner_export_users(user: dict = Depends(require_owner)):
+    import csv
+    import io
+    from database.users import export_users_csv_rows
+    rows = export_users_csv_rows()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["user_id", "username", "first_name", "last_name", "join_date",
+                     "last_seen", "is_banned", "ban_reason", "downloads"])
+    fields = ("user_id", "username", "first_name", "last_name", "join_date",
+              "last_seen", "is_banned", "ban_reason", "downloads")
+    for row in rows:
+        writer.writerow([row.get(key, "") for key in fields])
+    log_admin_action(user["_id"], "mini_app_export_users", detail=f"rows={len(rows)}")
+    return Response(content="\ufeff" + buffer.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=xelvor-users.csv"})
