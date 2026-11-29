@@ -33,7 +33,7 @@ jobs:
           html = Path("webapp/index.html").read_text(encoding="utf-8")
           scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
           assert scripts, "Mini App JavaScript block is missing"
-          Path("/tmp/xelvor-mini-admin.js").write_text("\\n".join(scripts), encoding="utf-8")
+          Path("/tmp/xelvor-mini-admin.js").write_text("\n".join(scripts), encoding="utf-8")
           PY
           node --check /tmp/xelvor-mini-admin.js
       - name: Validate anti-spam policy source
