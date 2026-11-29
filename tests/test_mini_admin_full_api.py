@@ -54,3 +54,21 @@ def test_broadcast_confirmation_requires_challenge():
         pass
     else:
         raise AssertionError("broadcast send must require a preview challenge")
+
+
+def test_admin_row_serializer_never_exposes_codes_or_tokens():
+    row = {"id": 1, "code": "BASIC-SECRET-CODE", "bot_token": "secret",
+           "encrypted_token": "ciphertext", "token_hash": "hash", "status": "active"}
+    safe = mini_admin._safe_admin_rows([row])[0]
+    assert safe == {"id": 1, "status": "active"}
+
+
+def test_cross_origin_mini_app_request_is_rejected(monkeypatch):
+    monkeypatch.setattr(mini_admin, "BOT_TOKEN", "test-token")
+    monkeypatch.setenv("ADMIN_WEBAPP_URL", "https://example.com/mini-admin")
+    try:
+        mini_admin.require_admin(authorization=None, origin="https://attacker.example")
+    except HTTPException as exc:
+        assert exc.status_code == 403
+    else:
+        raise AssertionError("foreign browser origins must be rejected")
