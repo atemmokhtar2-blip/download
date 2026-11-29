@@ -180,6 +180,7 @@ def mini_admin_users(
 
 @router.post("/api/mini-admin/users/{target_id}/ban")
 def mini_admin_ban(target_id: int, payload: BanRequest, user: dict = Depends(require_permission("admin.users"))):
+    _enforce_mutation_cooldown(user["_id"], "ban")
     if target_id <= 0 or target_id == user["_id"]:
         raise HTTPException(status_code=400, detail="Invalid target user")
     if not get_user(target_id):
@@ -193,6 +194,7 @@ def mini_admin_ban(target_id: int, payload: BanRequest, user: dict = Depends(req
 
 @router.post("/api/mini-admin/users/{target_id}/unban")
 def mini_admin_unban(target_id: int, user: dict = Depends(require_permission("admin.users"))):
+    _enforce_mutation_cooldown(user["_id"], "unban")
     if target_id <= 0:
         raise HTTPException(status_code=400, detail="Invalid target user")
     if not get_user(target_id):
@@ -330,7 +332,8 @@ def mini_admin_maintenance(user: dict = Depends(require_admin)):
 @router.post("/api/mini-admin/maintenance")
 def mini_admin_set_maintenance(enabled: bool,
         user: dict = Depends(require_permission("admin.maintenance"))):
-    _enforce_mutation_cooldown(user["_id"], "maintenance_toggle")\n    from utils.maintenance import set_maintenance_mode
+    _enforce_mutation_cooldown(user["_id"], "maintenance_toggle")
+    from utils.maintenance import set_maintenance_mode
     set_maintenance_mode(enabled)
     log_admin_action(user["_id"], "mini_app_maintenance", detail=f"enabled={enabled}")
     return {"ok": True, "enabled": enabled}
@@ -363,7 +366,8 @@ async def mini_admin_support_reply(ticket_id: int, payload: SupportReplyRequest,
     ticket = support.get_ticket(ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
-    _enforce_mutation_cooldown(user["_id"], "support_reply", 0.5)\n    support.add_admin_reply(ticket_id, payload.message)
+    _enforce_mutation_cooldown(user["_id"], "support_reply", 0.5)
+    support.add_admin_reply(ticket_id, payload.message)
     log_admin_action(user["_id"], "mini_app_support_reply", int(ticket["user_id"]),
                      detail=f"ticket={ticket.get('ticket_no','')}")
     # Best-effort user notification through Telegram Bot API; never log URL/token.
@@ -459,7 +463,8 @@ def mini_admin_owner_code_detail(code_id: int,
 def mini_admin_owner_create_code(payload: CodeCreateRequest,
         user: dict = Depends(require_owner)):
     from services import redemption
-    _enforce_mutation_cooldown(user["_id"], "code_create", 2.0)\n    result = redemption.create_code(
+    _enforce_mutation_cooldown(user["_id"], "code_create", 2.0)
+    result = redemption.create_code(
         plan=payload.plan, runtime_days=payload.runtime_days,
         max_uses=payload.max_uses, valid_days=payload.valid_days,
         valid_hours=payload.valid_hours, targeted_user_id=payload.targeted_user_id,
@@ -504,7 +509,8 @@ def mini_admin_owner_grant_staff(payload: RoleGrantRequest,
         raise HTTPException(status_code=400, detail="Role cannot be granted")
     if payload.user_id == user["_id"] or is_admin(payload.user_id):
         raise HTTPException(status_code=409, detail="Environment admins and owner are immutable")
-    _enforce_mutation_cooldown(user["_id"], "staff_grant")\n    add_extra_admin(payload.user_id, payload.role, granted_by=user["_id"])
+    _enforce_mutation_cooldown(user["_id"], "staff_grant")
+    add_extra_admin(payload.user_id, payload.role, granted_by=user["_id"])
     log_admin_action(user["_id"], "mini_app_staff_grant", payload.user_id,
                      detail=f"role={payload.role}")
     return {"ok": True}
@@ -516,7 +522,8 @@ def mini_admin_owner_revoke_staff(target_id: int,
     from database.bot_settings import remove_extra_admin
     if target_id <= 0 or target_id == user["_id"] or is_admin(target_id):
         raise HTTPException(status_code=409, detail="Target is immutable")
-    _enforce_mutation_cooldown(user["_id"], "staff_revoke")\n    remove_extra_admin(target_id)
+    _enforce_mutation_cooldown(user["_id"], "staff_revoke")
+    remove_extra_admin(target_id)
     log_admin_action(user["_id"], "mini_app_staff_revoke", target_id, "owner revoked staff")
     return {"ok": True}
 
@@ -532,7 +539,8 @@ def mini_admin_owner_subscription(user: dict = Depends(require_owner)):
 def mini_admin_owner_subscription_toggle(enabled: bool = Query(...),
         user: dict = Depends(require_owner)):
     from database import subscription
-    _enforce_mutation_cooldown(user["_id"], "subscription_toggle")\n    subscription.set_subscription_enabled(enabled)
+    _enforce_mutation_cooldown(user["_id"], "subscription_toggle")
+    subscription.set_subscription_enabled(enabled)
     log_admin_action(user["_id"], "mini_app_subscription_toggle",
                      detail=f"enabled={enabled}")
     return {"ok": True, "enabled": enabled}
@@ -565,7 +573,8 @@ def mini_admin_owner_add_channel(channel_ref: str = Query(min_length=2, max_leng
         link_result = _telegram_api_call("createChatInviteLink", {"chat_id": chat_ref, "name": "mandatory-subscription"})
         if link_result.get("ok"):
             verified_invite = str((link_result.get("result") or {}).get("invite_link") or "")
-    _enforce_mutation_cooldown(user["_id"], "channel_add")\n    channel_id = subscription.add_channel(0, channel_ref, verified_title, verified_invite, user["_id"])
+    _enforce_mutation_cooldown(user["_id"], "channel_add")
+    channel_id = subscription.add_channel(0, channel_ref, verified_title, verified_invite, user["_id"])
     if not subscription.subscription_enabled():
         subscription.set_subscription_enabled(True)
     log_admin_action(user["_id"], "mini_app_subscription_channel_add", channel_id,
@@ -580,7 +589,8 @@ def mini_admin_owner_delete_channel(channel_id: int,
     channel = subscription.get_channel(channel_id)
     if not channel or int(channel.get("instance_id") or 0) != 0:
         raise HTTPException(status_code=404, detail="Main-bot channel not found")
-    _enforce_mutation_cooldown(user["_id"], "channel_delete")\n    subscription.remove_channel(channel_id)
+    _enforce_mutation_cooldown(user["_id"], "channel_delete")
+    subscription.remove_channel(channel_id)
     log_admin_action(user["_id"], "mini_app_subscription_channel_remove", channel_id)
     return {"ok": True}
 
@@ -671,6 +681,7 @@ class ConfirmRequest(BaseModel):
 @router.post("/api/mini-admin/owner/instances/{instance_id}/stop")
 async def mini_admin_owner_stop_instance(instance_id: int, payload: ConfirmRequest,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "instance_stop")
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
@@ -689,6 +700,7 @@ async def mini_admin_owner_stop_instance(instance_id: int, payload: ConfirmReque
 @router.post("/api/mini-admin/owner/instances/{instance_id}/start")
 async def mini_admin_owner_start_instance(instance_id: int, payload: ConfirmRequest,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "instance_start")
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
@@ -710,6 +722,7 @@ async def mini_admin_owner_start_instance(instance_id: int, payload: ConfirmRequ
 @router.post("/api/mini-admin/owner/instances/{instance_id}/extend")
 async def mini_admin_owner_extend_instance(instance_id: int, payload: ConfirmRequest,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "instance_extend")
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
@@ -732,6 +745,7 @@ async def mini_admin_owner_extend_instance(instance_id: int, payload: ConfirmReq
 @router.post("/api/mini-admin/owner/instances/{instance_id}/switch-plan")
 async def mini_admin_owner_switch_instance_plan(instance_id: int, payload: ConfirmRequest,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "instance_plan")
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
@@ -748,6 +762,7 @@ async def mini_admin_owner_switch_instance_plan(instance_id: int, payload: Confi
 @router.delete("/api/mini-admin/owner/instances/{instance_id}")
 async def mini_admin_owner_delete_instance(instance_id: int, confirm: bool = Query(default=False),
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "instance_delete", 3.0)
     if not confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     from services import referral
@@ -768,6 +783,7 @@ async def mini_admin_owner_delete_instance(instance_id: int, confirm: bool = Que
 @router.post("/api/mini-admin/owner/cleanup")
 def mini_admin_owner_cleanup(payload: ConfirmRequest,
         user: dict = Depends(require_owner)):
+    _enforce_mutation_cooldown(user["_id"], "cleanup", 3.0)
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required")
     import os
