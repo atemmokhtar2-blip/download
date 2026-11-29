@@ -538,7 +538,7 @@ def mini_admin_owner_add_channel(channel_ref: str = Query(min_length=2, max_leng
     # confirms that the bot can inspect membership (bot must be admin/creator).
     chat_ref = int(channel_ref) if channel_ref.lstrip("-").isdigit() else channel_ref
     chat = _telegram_api_call("getChat", {"chat_id": chat_ref})
-    member = _telegram_api_call("getChatMember", {"chat_id": chat_ref, "user_id": int(__import__("config.settings", fromlist=["BOT_TOKEN"]).BOT_TOKEN and _bot_identity_id())})
+    member = _telegram_api_call("getChatMember", {"chat_id": chat_ref, "user_id": _bot_identity_id()})
     if not chat.get("ok") or not member.get("ok"):
         raise HTTPException(status_code=400, detail="Telegram cannot access this channel; verify the channel ID and bot membership")
     bot_status = (member.get("result") or {}).get("status")
