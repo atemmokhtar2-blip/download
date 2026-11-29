@@ -774,3 +774,68 @@ def mini_admin_owner_cleanup(payload: ConfirmRequest,
     log_admin_action(user["_id"], "mini_app_owner_cleanup",
                      detail=f"removed={removed} freed={freed}")
     return {"ok": True, "removed": removed, "freed_bytes": freed}
+
+
+@router.get("/api/mini-admin/users/{target_id}")
+def mini_admin_user_detail(target_id: int,
+        user: dict = Depends(require_admin)):
+    from database.downloads import get_user_download_stats
+    from database.users import get_user
+    row = get_user(target_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    allowed = ("user_id", "username", "first_name", "last_name", "language",
+               "join_date", "last_seen", "is_banned", "ban_reason", "downloads")
+    profile = {k: row.get(k) for k in allowed}
+    return {"user": profile, "downloads": get_user_download_stats(target_id)}
+
+
+@router.get("/api/mini-admin/analytics")
+def mini_admin_analytics(days: int = Query(default=30, ge=1, le=90),
+        user: dict = Depends(require_admin)):
+    from database.downloads import (get_downloads_by_platform, get_top_user_today,
+                                     get_total_data_bytes, get_top_users_by_size)
+    from database.users import get_top_users, get_active_today, get_active_24h
+    return {"platforms": get_platform_analytics(days),
+            "top_downloaders": _safe_admin_rows(get_top_users(20)),
+            "top_data_users": _safe_admin_rows(get_top_users_by_size(20)),
+            "top_today": get_top_user_today(),
+            "active_today": get_active_today(), "active_24h": get_active_24h(),
+            "total_data_bytes": get_total_data_bytes(),
+            "platform_totals": get_downloads_by_platform()}
+
+
+@router.get("/api/mini-admin/owner/reports")
+def mini_admin_owner_reports(user: dict = Depends(require_owner)):
+    from database.users import get_ghost_users
+    from database.downloads import get_suspicious_users, get_top_users_by_size
+    from services import referral
+    return {"suspicious_users": _safe_admin_rows(get_suspicious_users(50)),
+            "ghost_users": _safe_admin_rows(get_ghost_users(50)),
+            "heavy_users": _safe_admin_rows(get_top_users_by_size(30)),
+            "top_referrers": _safe_admin_rows(referral.get_top_referrers(30))}
+
+
+@router.post("/api/mini-admin/owner/announce-update")
+async def mini_admin_announce_update(payload: BroadcastDraftRequest,
+        user: dict = Depends(require_owner)):
+    # Same owner-only boundary as the original admin_announce_update callback.
+    from database.users import get_all_user_ids
+    from database.broadcast import log_broadcast
+    now = time.time()
+    if now - _last_broadcast_at.get(user["_id"], 0) < 60:
+        raise HTTPException(status_code=429, detail="Wait before sending another broadcast")
+    _last_broadcast_at[user["_id"]] = now
+    recipients = get_all_user_ids()
+    message = "🆕 <b>تحديث جديد لبوت XELVOR</b>\n\n" + payload.message
+    success = failed = 0
+    for target_id in recipients:
+        if await asyncio.to_thread(_telegram_send_message, int(target_id), message):
+            success += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.04)
+    log_broadcast(user["_id"], message, len(recipients), success, failed)
+    log_admin_action(user["_id"], "mini_app_update_announcement",
+                     detail=f"total={len(recipients)} success={success} failed={failed}")
+    return {"ok": True, "total": len(recipients), "success": success, "failed": failed}
