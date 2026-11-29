@@ -24,6 +24,18 @@ jobs:
           python-version: "3.12"
       - name: Compile Python sources
         run: python -m compileall -q .
+      - name: Validate Telegram Mini App JavaScript
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          html = Path("webapp/index.html").read_text(encoding="utf-8")
+          scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+          assert scripts, "Mini App JavaScript block is missing"
+          Path("/tmp/xelvor-mini-admin.js").write_text("\\n".join(scripts), encoding="utf-8")
+          PY
+          node --check /tmp/xelvor-mini-admin.js
       - name: Validate anti-spam policy source
         run: |
           python - <<'PY'
