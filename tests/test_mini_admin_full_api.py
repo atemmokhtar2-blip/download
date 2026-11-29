@@ -31,7 +31,7 @@ def test_full_admin_routes_are_registered():
         "/api/mini-admin/owner/staff",
         "/api/mini-admin/owner/subscription",
         "/api/mini-admin/broadcast/preview",
-        "/api/mini-admin/broadcast/send",
+        "/api/mini-admin/broadcast/send",\n        "/api/mini-admin/broadcast/media",\n        "/api/mini-admin/owner/users/export",
     }
     assert expected.issubset(paths)
 
