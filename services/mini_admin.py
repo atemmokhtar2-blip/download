@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
@@ -928,3 +928,62 @@ def mini_admin_owner_export_users(user: dict = Depends(require_owner)):
     log_admin_action(user["_id"], "mini_app_export_users", detail=f"rows={len(rows)}")
     return Response(content="\ufeff" + buffer.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": "attachment; filename=xelvor-users.csv"})
+
+
+@router.post("/api/mini-admin/broadcast/media")
+async def mini_admin_broadcast_media(
+        files: list[UploadFile] = File(...),
+        caption: str = Form(default=""),
+        confirm: bool = Form(default=False),
+        user: dict = Depends(require_owner)):
+    if not confirm:
+        raise HTTPException(status_code=400, detail="Explicit broadcast confirmation required")
+    _enforce_mutation_cooldown(user["_id"], "broadcast_media", 60.0)
+    if not files or len(files) > 10:
+        raise HTTPException(status_code=400, detail="Upload between 1 and 10 media files")
+    if len(caption) > 1000:
+        raise HTTPException(status_code=400, detail="Caption is too long")
+    prepared = []
+    for upload in files:
+        content_type = (upload.content_type or "").lower()
+        if not (content_type.startswith("image/") or content_type.startswith("video/")
+                or content_type in ("application/pdf", "application/zip", "application/octet-stream")
+                or content_type.startswith("audio/")):
+            raise HTTPException(status_code=415, detail="Unsupported media type")
+        data = await upload.read(20 * 1024 * 1024 + 1)
+        if not data or len(data) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Each media file must be at most 20 MB")
+        prepared.append((upload.filename or "media", content_type, data))
+    from database.users import get_all_user_ids
+    from database.broadcast import log_broadcast
+    from telegram import Bot, InputFile
+    recipients = get_all_user_ids()
+    bot = Bot(token=BOT_TOKEN)
+    success = failed = 0
+    await bot.initialize()
+    try:
+        for target_id in recipients:
+            try:
+                for index, (filename, content_type, data) in enumerate(prepared):
+                    media = InputFile(data, filename=filename)
+                    text_caption = caption if index == 0 and caption else None
+                    if content_type.startswith("image/"):
+                        await bot.send_photo(chat_id=int(target_id), photo=media, caption=text_caption)
+                    elif content_type.startswith("video/"):
+                        await bot.send_video(chat_id=int(target_id), video=media, caption=text_caption)
+                    elif content_type.startswith("audio/"):
+                        await bot.send_audio(chat_id=int(target_id), audio=media, caption=text_caption)
+                    else:
+                        await bot.send_document(chat_id=int(target_id), document=media, caption=text_caption)
+                    await asyncio.sleep(0.04)
+                success += 1
+            except Exception:
+                failed += 1
+    finally:
+        await bot.shutdown()
+    log_broadcast(user["_id"], (caption or "[media broadcast]")[:500],
+                  len(recipients), success, failed)
+    log_admin_action(user["_id"], "mini_app_media_broadcast",
+                     detail=f"files={len(prepared)} total={len(recipients)} success={success} failed={failed}")
+    return {"ok": True, "total": len(recipients), "success": success, "failed": failed,
+            "files": len(prepared)}
