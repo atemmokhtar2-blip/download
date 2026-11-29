@@ -70,6 +70,12 @@ def validate_telegram_init_data(init_data: str, bot_token: str, *, now: int | No
 def require_admin(authorization: str | None = Header(default=None, alias="Authorization"), origin: str | None = Header(default=None, alias="Origin")) -> dict:
     if not BOT_TOKEN:
         raise HTTPException(status_code=503, detail="Telegram bot authentication is not configured")
+    configured_url = __import__("os").getenv("ADMIN_WEBAPP_URL", "").strip()
+    if origin and configured_url:
+        configured = urlsplit(configured_url)
+        expected_origin = f"{configured.scheme}://{configured.netloc}"
+        if origin.rstrip("/") != expected_origin.rstrip("/"):
+            raise HTTPException(status_code=403, detail="Origin is not allowed")
     if not authorization or not authorization.startswith("tma "):
         raise HTTPException(status_code=401, detail="Telegram authentication required")
     try:
