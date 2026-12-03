@@ -518,6 +518,8 @@ class FacebookEngine(PlatformEngine):
         "page-merge strategy (never trust a video-only CDN URL)",
         "m.facebook / mbasic.facebook host fallback",
         "yt-dlp bestvideo+bestaudio DASH merge",
+        "share/fb.watch/l.facebook redirect resolve + id-based URL variants",
+        "session cookies for yt-dlp (FACEBOOK_COOKIES) + wall classification",
     )
     capabilities = frozenset({"video", "audio", "image"})
     domains = ("facebook.com", "fb.watch", "fb.com", "facebookreel.com")
@@ -583,8 +585,9 @@ class FacebookEngine(PlatformEngine):
             error_logger.error(
                 "FacebookEnginePro scrape before download failed (continuing with page merge): %s", exc)
 
+        from services.facebook_scraper import candidate_urls
         for page_url in dict.fromkeys([
-            normalized_url,
+            *candidate_urls(normalized_url),
             url,
             url.replace("://www.facebook.com", "://m.facebook.com"),
             url.replace("://www.facebook.com", "://mbasic.facebook.com"),

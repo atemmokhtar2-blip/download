@@ -1623,6 +1623,14 @@ async def _generic_download_video(url: str, format_id: str = "best", quality_lab
                 if cancel_check is not None:
                     cancel_check()
                 opts = {**_base_opts(progress, loop), "format": fmt, "merge_output_format": "mp4", "noplaylist": True}
+                if _force_page and "cookiefile" not in opts and "cookiesfrombrowser" not in opts:
+                    try:
+                        from services.facebook_scraper import cookie_file as _fb_cookie_file
+                        _fbcf = _fb_cookie_file()
+                        if _fbcf:
+                            opts["cookiefile"] = _fbcf
+                    except Exception:
+                        pass
                 if clients:
                     opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = clients
                 try:
