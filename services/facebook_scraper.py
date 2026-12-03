@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import unquote, urlparse
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from urllib.parse import parse_qs, unquote, urlparse
 
 from utils import tls
 
@@ -68,33 +70,171 @@ def _http_get(url: str, headers: dict | None = None, timeout: int = 20):
     return requests.get(url, headers=hdrs, timeout=timeout, allow_redirects=True)
 
 
+_FB_HOST_RE = re.compile(r"^(?:www\.|m\.|web\.|mbasic\.|mobile\.|touch\.|business\.|l\.|lm\.)?(?:facebook\.com|fb\.com|fb\.watch|fb\.me|facebookwkhpilnemxj7asaniu7vnjjbtjgcr3qtnk3ucd3rj5fdw5yd\.onion)$")
+_TRACKING_PARAMS = {"fbclid", "mibextid", "__tn__", "__cft__", "__xts__", "_rdr", "sfnsn",
+                    "extid", "ref", "refsrc", "s", "app", "rdid", "share_url", "_fb_noscript"}
+_SHARE_RE = re.compile(r"^/share/(?:r|v|p|reel|videos?)/[^/?#]+", re.I)
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlparse(url).netloc or "").lower().split("@")[-1].split(":")[0]
+    except Exception:
+        return ""
+
+
+def is_facebook_url(url: str) -> bool:
+    return bool(_FB_HOST_RE.match(_host(url)))
+
+
+def extract_video_id(url: str) -> str:
+    """Best-effort numeric video/reel id from any Facebook URL shape."""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return ""
+    qs = parse_qs(u.query)
+    for key in ("v", "video_id", "story_fbid", "fbid", "id"):
+        val = (qs.get(key) or [""])[0]
+        if val.isdigit() and len(val) >= 8:
+            return val
+    m = re.search(r"/(?:reel|reels|videos?|watch|v)/(?:[^/]+/)?(\d{8,})", u.path)
+    if m:
+        return m.group(1)
+    m = re.search(r"/videos/(?:[^/]+/)?(\d{8,})", u.path)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _clean_url(url: str) -> str:
+    """Drop tracking params and map every mobile/regional host to www."""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return url
+    host = u.netloc.lower()
+    if host.endswith("facebook.com") and host not in ("www.facebook.com",):
+        if host.split(".")[0] in ("m", "web", "mbasic", "mobile", "touch"):
+            host = "www.facebook.com"
+    qs = parse_qs(u.query, keep_blank_values=False)
+    keep = [(k, v[0]) for k, v in qs.items() if k.lower() not in _TRACKING_PARAMS]
+    from urllib.parse import urlencode, urlunparse
+    return urlunparse((u.scheme or "https", host, u.path, "", urlencode(keep), ""))
+
+
+def _unwrap_redirector(url: str) -> str:
+    """l.facebook.com/l.php?u=<target> -> target."""
+    try:
+        u = urlparse(url)
+        if u.netloc.lower() in ("l.facebook.com", "lm.facebook.com") and u.path.startswith("/l.php"):
+            target = (parse_qs(u.query).get("u") or [""])[0]
+            if target.startswith("http"):
+                return unquote(target)
+    except Exception:
+        pass
+    return url
+
+
 def normalize_facebook_url(url: str) -> str:
-    url = (url or "").strip()
+    url = _unwrap_redirector((url or "").strip())
     if not url:
         return url
-    url = url.replace("://m.facebook.com", "://www.facebook.com")
-    url = url.replace("://mobile.facebook.com", "://www.facebook.com")
-    url = url.replace("://mbasic.facebook.com", "://www.facebook.com")
-    if "fb.watch" in url or "fb.com" in url:
+    if "://" not in url:
+        url = "https://" + url
+    host = _host(url)
+    path = urlparse(url).path
+    needs_expand = host in ("fb.watch", "fb.me", "fb.com", "www.fb.com") or bool(_SHARE_RE.match(path))
+    url = _clean_url(url)
+    if needs_expand:
         try:
             r = _http_get(url, timeout=15)
-            final = getattr(r, "url", "") or url
-            if final:
-                url = final
+            final = getattr(r, "url", "") or ""
+            # A redirect into a login/checkpoint wall is not a resolution.
+            if (final and is_facebook_url(final) and not re.search(r"/(login|checkpoint)\b", final)
+                    and not _SHARE_RE.match(urlparse(final).path)):
+                url = _clean_url(_unwrap_redirector(final))
+            else:
+                text = getattr(r, "text", "") or ""
+                m = re.search(r'property="og:url" content="([^"]+)"', text)
+                if m:
+                    url = _clean_url(html.unescape(m.group(1)))
         except Exception as exc:
             logger.debug("FB redirect expansion skipped for %s: %s", url, exc)
     return url
+
+
+def candidate_urls(url: str) -> list[str]:
+    """Ordered page-URL variants for the same video, original shape first."""
+    out = [url]
+    vid = extract_video_id(url)
+    if vid:
+        out += [
+            f"https://www.facebook.com/watch/?v={vid}",
+            f"https://www.facebook.com/reel/{vid}",
+            f"https://www.facebook.com/video.php?v={vid}",
+            f"https://m.facebook.com/watch/?v={vid}",
+        ]
+    return list(dict.fromkeys(out))
+
+
+_COOKIE_FILE_CACHE: dict = {}
+
+
+def cookie_file() -> str | None:
+    """Netscape cookie file for yt-dlp built from FACEBOOK_COOKIES / FB_COOKIES /
+    FACEBOOK_C_USER+XS, else a cwd cookies.txt. None when no session exists."""
+    raw = _facebook_cookie()
+    if not raw:
+        return "cookies.txt" if os.path.exists("cookies.txt") else None
+    cached = _COOKIE_FILE_CACHE.get(raw)
+    if cached and os.path.exists(cached):
+        return cached
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.strip().split("=", 1)
+        if k:
+            lines.append(f".facebook.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}")
+    fd, path = tempfile.mkstemp(prefix="fbcookies_", suffix=".txt")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)
+    _COOKIE_FILE_CACHE[raw] = path
+    return path
+
+
+def classify_error(text: str) -> str:
+    """Map a yt-dlp/page error into a stable reason code."""
+    t = (text or "").lower()
+    if any(x in t for x in ("429", "too many requests", "rate limit", "rate-limit")):
+        return "rate_limited"
+    if any(x in t for x in ("not available in your country", "geo", "your location")):
+        return "geo_blocked"
+    if any(x in t for x in ("checkpoint", "temporarily blocked")):
+        return "checkpoint"
+    if any(x in t for x in ("registered users", "log in", "login required", "use --cookies", "cookies for the authentication")):
+        return "login_required_or_private"
+    if any(x in t for x in ("private", "friends")):
+        return "login_required_or_private"
+    if any(x in t for x in ("removed", "deleted", "isn't available", "is not available", "unavailable", "no video formats")):
+        return "unavailable"
+    if "cannot parse data" in t:
+        return "extractor_outdated_or_unavailable"
+    return "unknown"
 
 
 def _unescape_url(value: str | None) -> str:
     if not value:
         return ""
     value = html.unescape(value)
-    value = value.replace("\\/", "/").replace("\\u0025", "%").replace("\\u0026", "&")
-    try:
-        value = value.encode("utf-8").decode("unicode_escape")
-    except Exception:
-        pass
+    value = value.replace("\\/", "/")
+    if "\\u" in value:
+        try:
+            value = json.loads('"' + value.replace('"', '\\"') + '"')
+        except Exception:
+            value = value.replace("\\u0025", "%").replace("\\u0026", "&")
     for _ in range(2):
         if "%" in value:
             value = unquote(value)
@@ -102,12 +242,16 @@ def _unescape_url(value: str | None) -> str:
 
 
 def _is_login_or_unavailable(html_text: str) -> bool:
+    """True only for real wall/unavailable signals, not any page that links to login."""
     text = (html_text or "").lower()
-    return any(x in text for x in (
-        "you must log in", "login", "content isn't available", "content is not available",
+    if any(x in text for x in (
+        "you must log in", "log in to continue", "log into facebook",
+        "content isn't available", "content is not available",
         "this video isn't available", "this content isn't available right now",
-        "checkpoint", "temporarily blocked", "sorry, this content isn't available",
-    ))
+        "temporarily blocked", "sorry, this content isn't available",
+    )):
+        return True
+    return "/checkpoint/" in text and "browser_native" not in text
 
 
 def _probe_media_url(url: str | None) -> tuple[bool, int, str]:
@@ -184,7 +328,7 @@ def _base_result(url: str, play_url: str, source: str, title: str = "Facebook Vi
         "url": url,
         "webpage_url": url,
         "ext": "mp4",
-        "media_id": str(abs(hash(url)) % 10_000_000),
+        "media_id": extract_video_id(url) or __import__("hashlib").md5(url.encode()).hexdigest()[:12],
         "play_url": hd_url or play_url,
         "sd_url": play_url,
         "hd_url": hd_url or None,
@@ -193,6 +337,55 @@ def _base_result(url: str, play_url: str, source: str, title: str = "Facebook Vi
         {"label": "HD", "format_id": "hd", "has_audio": True} if hd_url else None,
         {"label": "Best", "format_id": "best", "has_audio": True},
     ] if q]}
+
+
+def _ytdlp_extract(url: str):
+    """Run yt-dlp metadata extraction with session cookies, retries and variants.
+
+    Returns (info, last_error_text). Walks page-URL variants built from the
+    video id (watch / reel / video.php / m.) and retries transient failures.
+    """
+    import yt_dlp
+    last_err = ""
+    for variant in candidate_urls(url):
+        for attempt in range(2):
+            try:
+                info = _ytdlp_once(yt_dlp, variant)
+                if info:
+                    return info, ""
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                kind = classify_error(last_err)
+                if kind in ("login_required_or_private", "unavailable", "geo_blocked", "checkpoint"):
+                    break  # same video, another URL shape will not help
+                if kind == "rate_limited" or attempt == 0:
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
+                break
+        # a definitive wall on the first shape is final
+        if classify_error(last_err) in ("login_required_or_private", "geo_blocked", "checkpoint") and variant == url:
+            if not extract_video_id(url):
+                break
+    return None, last_err
+
+
+def _ytdlp_once(yt_dlp, url: str):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "socket_timeout": 20,
+        "extractor_retries": 2,
+        "extract_flat": False,
+        "noplaylist": True,
+        "http_headers": _FB_HEADERS,
+    }
+    cf = cookie_file()
+    if cf:
+        opts["cookiefile"] = cf
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
 
 
 def _from_ytdlp(url: str) -> dict | None:
@@ -207,11 +400,13 @@ def _from_ytdlp(url: str) -> dict | None:
             "noplaylist": True,
             "http_headers": _FB_HEADERS,
         }
-        if os.path.exists("cookies.txt"):
-            opts["cookiefile"] = "cookies.txt"
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info, err = _ytdlp_extract(url)
         if not info:
+            if err:
+                reason = classify_error(err)
+                logger.info("Facebook yt-dlp provider failed reason=%s: %s", reason, err[:200])
+                return {"requires_login": reason in ("login_required_or_private", "checkpoint"),
+                        "error_reason": reason, "source": "yt_dlp"} if reason != "unknown" else None
             return None
         formats = info.get("formats") or []
         progressive = None
@@ -237,6 +432,14 @@ def _from_ytdlp(url: str) -> dict | None:
             thumbnail=info.get("thumbnail") or "",
             hd_url=play if int((best or {}).get("height") or 0) >= 720 else "",
         )
+        heights = sorted({int(f.get("height") or 0) for f in formats
+                          if f.get("vcodec") not in (None, "none") and int(f.get("height") or 0) >= 144})
+        if len(heights) > 1:
+            result["available_heights"] = heights
+            # Real per-height rows (downloader maps "720p" to a capped merge chain).
+            result["qualities"] = [
+                {"label": f"{h}p", "format_id": f"{h}p", "has_audio": True} for h in heights[-5:]
+            ] + [{"label": "Best", "format_id": "best", "has_audio": True}]
         result["duration_secs"] = int(info.get("duration") or 0)
         result["duration"] = f"{result['duration_secs']}s" if result["duration_secs"] else "Unknown"
         result["media_id"] = str(info.get("id") or result["media_id"])
@@ -249,6 +452,25 @@ def _from_ytdlp(url: str) -> dict | None:
     except Exception as exc:
         logger.info("Facebook yt-dlp provider failed: %s", exc)
         return None
+
+
+def _anchor_candidates(html_text: str, vid: str, candidates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Prefer candidates that sit near the requested video id (reels pages embed
+    related videos too). Falls back to the original order when nothing anchors."""
+    if not vid:
+        return candidates
+    pos = [m.start() for m in re.finditer(re.escape(vid), html_text)]
+    if not pos:
+        return candidates
+    def dist(item):
+        raw = item[1]
+        key = raw.split("?")[0][-40:]
+        i = html_text.find(key.replace("/", "\\/")) if key else -1
+        if i < 0:
+            i = html_text.find(key)
+        return min((abs(i - p) for p in pos), default=10**9) if i >= 0 else 10**9
+    near = [c for c in candidates if dist(c) < 20000]
+    return near or candidates
 
 
 def _extract_video_candidates(html_text: str) -> list[tuple[str, str]]:
@@ -299,13 +521,13 @@ def _extract_title_thumb(html_text: str) -> tuple[str, str]:
 def _from_html(url: str, *, mobile: bool = False) -> dict | None:
     fetch_url = url
     if mobile:
-        fetch_url = url.replace("www.facebook.com", "mbasic.facebook.com").replace("facebook.com", "mbasic.facebook.com")
+        fetch_url = re.sub(r"^(https?://)(?:[a-z0-9-]+\.)?facebook\.com", r"\1mbasic.facebook.com", url)
     try:
         r = _http_get(fetch_url, timeout=20)
         text = getattr(r, "text", "") or ""
         if len(text) < 400:
             return None
-        candidates = _extract_video_candidates(text)
+        candidates = _anchor_candidates(text, extract_video_id(url), _extract_video_candidates(text))
         if not candidates:
             return {"requires_login": True, "source": "mobile_html" if mobile else "html"} if _is_login_or_unavailable(text) else None
         title, thumb = _extract_title_thumb(text)
@@ -339,21 +561,35 @@ def scrape_facebook(url: str) -> dict | None:
     ]
     results: list[dict] = []
     login_hint = False
-    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+    reasons: list[str] = []
+    pool = ThreadPoolExecutor(max_workers=len(providers))
+    try:
         future_map = {pool.submit(fn): name for name, fn in providers}
-        for future in as_completed(future_map, timeout=_PROVIDER_TIMEOUT):
+        done, pending = wait(list(future_map), timeout=_PROVIDER_TIMEOUT)
+        for fut in pending:
+            fut.cancel()
+            logger.info("Facebook provider=%s timed out after %ss", future_map[fut], _PROVIDER_TIMEOUT)
+        for future in done:
             name = future_map[future]
             try:
-                result = future.result(timeout=1)
-                if result and result.get("requires_login"):
-                    login_hint = True
-                    continue
-                if result and result.get("play_url"):
-                    _score_result(result)
-                    logger.info("Facebook provider=%s score=%s", name, result.get("provider_score"))
-                    results.append(result)
+                result = future.result()
             except Exception as exc:
                 logger.debug("Facebook provider=%s failed: %s", name, exc)
+                continue
+            if result and result.get("requires_login"):
+                login_hint = True
+                if result.get("error_reason"):
+                    reasons.append(result["error_reason"])
+                continue
+            if result and result.get("error_reason") and not result.get("play_url"):
+                reasons.append(result["error_reason"])
+                continue
+            if result and result.get("play_url"):
+                _score_result(result)
+                logger.info("Facebook provider=%s score=%s", name, result.get("provider_score"))
+                results.append(result)
+    finally:
+        pool.shutdown(wait=False)  # never block on a hung provider thread
 
     if results:
         results.sort(key=lambda r: int(r.get("provider_score") or 0), reverse=True)
@@ -362,19 +598,25 @@ def scrape_facebook(url: str) -> dict | None:
             {"source": r.get("source"), "score": r.get("provider_score"), "probe": r.get("cdn_probe")}
             for r in results
         ]
-        best["engine_profile"] = "yt-dlp+html+mobile+cdn-probe"
+        best["engine_profile"] = "yt-dlp+html+mobile+cdn-probe+cookies+variants"
         logger.info("FacebookEnginePro selected source=%s score=%s", best.get("source"), best.get("provider_score"))
         return best
 
-    if login_hint:
+    if login_hint or reasons:
+        reason = next((r for r in reasons if r != "unknown"), "login_required_or_private")
+        walls = {"login_required_or_private": "Facebook content requires cookies/login or is private.",
+                 "checkpoint": "Facebook is asking the server session for a security checkpoint.",
+                 "geo_blocked": "This Facebook video is not available in the server's region.",
+                 "unavailable": "This Facebook video was removed or is unavailable.",
+                 "rate_limited": "Facebook is rate-limiting requests right now; retry shortly."}
         return {
             "platform": "Facebook",
             "media_type": "video",
             "url": url,
             "webpage_url": url,
-            "requires_login": True,
-            "error_reason": "login_required_or_private",
-            "message": "Facebook content requires cookies/login or is unavailable/private.",
+            "requires_login": reason in ("login_required_or_private", "checkpoint"),
+            "error_reason": reason,
+            "message": walls.get(reason, "Facebook content requires cookies/login or is unavailable/private."),
             "source": "facebook_pro",
             "provider_candidates": [],
         }
