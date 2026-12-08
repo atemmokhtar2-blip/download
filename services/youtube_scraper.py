@@ -210,7 +210,10 @@ def _extract_sync(url: str) -> dict:
 def _failure_payload(url: str, exc: Exception) -> dict:
     msg = str(exc)
     lower = msg.lower()
-    requires_login = any(x in lower for x in (
+    bot_check_required = any(x in lower for x in (
+        "sign in to confirm", "not a bot", "confirm you're not a bot",
+    ))
+    requires_login = bot_check_required or any(x in lower for x in (
         "sign in", "login", "cookies", "confirm your age", "age-restricted",
         "members-only", "private video", "this video is private",
     ))
@@ -231,7 +234,8 @@ def _failure_payload(url: str, exc: Exception) -> dict:
         "ext": "mp4",
         "media_id": "",
         "requires_login": requires_login,
-        "error_reason": "login_or_age_or_private_required" if requires_login else "youtube_extract_failed",
+        "bot_check_required": bot_check_required,
+        "error_reason": "youtube_bot_check" if bot_check_required else ("login_or_age_or_private_required" if requires_login else "youtube_extract_failed"),
         "provider_candidates": [{"provider": "yt-dlp-youtube", "ok": False, "error": msg[:240]}],
         "engine_profile": "yt-dlp-youtube-profiles",
     }
