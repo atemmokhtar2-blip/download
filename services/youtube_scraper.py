@@ -188,6 +188,21 @@ def _extract_sync(url: str) -> dict:
                 return info
         except Exception as exc:  # pragma: no cover - network/provider dependent
             last_err = exc
+            message = str(exc).lower()
+            # YouTube's sign-in / bot-verification gate is account/IP-wide for
+            # this request. Cycling through 14 player profiles only repeats the
+            # same rejection and delays the user; stop and report the real cause.
+            if any(marker in message for marker in (
+                "sign in to confirm", "not a bot", "login required",
+                "confirm your age", "age-restricted", "members-only",
+                "this video is private", "private video",
+            )):
+                logger.warning(
+                    "YouTube blocked extraction at profile=%s; stopping client ladder "
+                    "(cookies or a valid PO token may be required)",
+                    profile_name,
+                )
+                break
             logger.info("YouTube profile %s failed: %s", profile_name, exc)
     raise last_err or RuntimeError("YouTube extract failed")
 
