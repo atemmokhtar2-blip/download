@@ -91,3 +91,26 @@ client working while the adapter is deployed first. The updated Factory client
 sends version 1 explicitly and still rejects any response that omits or
 misstates the version or owner-admin attestation. Future incompatible contracts
 must use an explicit version migration rather than silently changing v1.
+
+### Per-instance switches
+
+A factory-created copy can have switches that belong to that copy alone. The
+Factory owns them; the copy reads them from the signed endpoint
+`GET /api/instance-switches?request_id=<provisioning request id>` using
+`FACTORY_SERVICE_SECRET` (same HMAC scheme as the provisioning API:
+`timestamp + "\n" + METHOD + "\n" + path + "\n" + body`).
+
+`services/instance_switches.py` is the only reader. It caches each answer for
+60 seconds, keys the cache by request id so one copy's answer is never reused
+for another, and treats every failure — missing `FACTORY_BASE_URL`, a secret
+shorter than 32 characters, a malformed request id, a timeout, a non-200, an
+unparsable body or a wrong shape — as "nothing is on". An instance with no
+switches, or with the Factory unreachable, behaves exactly as it did before
+switches existed.
+
+The one capability behind a switch today is `second_button`: the extra button
+on `/start` and its callback in `handlers/extra_feature.py`, which re-checks
+the switch server-side before doing anything. Adding a capability means adding
+a switch name and gating it the same way; it never changes an ungated path.
+`tests/test_instance_switch_isolation.py` holds the isolation and fail-closed
+matrix.

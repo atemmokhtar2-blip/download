@@ -258,6 +258,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=build_main_keyboard(context, user.id),
         )
 
+    # Per-instance switch: an extra capability the owner turned on for THIS
+    # copy only. When the switch is off — or the Factory cannot be reached —
+    # nothing is sent, so the welcome flow is byte-for-byte what it was.
+    try:
+        from services import instance_switches, plan_policy
+        instance = plan_policy.plan_context(context.bot).get("instance")
+        if instance and await instance_switches.switch_enabled_for_instance(
+                "second_button", instance):
+            await update.message.reply_text(
+                "🎁 ميزة إضافية مفعّلة في نسختك.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🎁 افتح الميزة الإضافية",
+                                         callback_data=f"extra:home:{int(user.id)}"),
+                ]]),
+            )
+    except Exception:
+        logger.debug("extra feature button skipped", exc_info=True)
+
     # The guide invitation is a one-time inline message, not a permanent menu
     # button. Its state is persisted in PostgreSQL and marked shown only after
     # Telegram confirms the invitation message was sent successfully.
