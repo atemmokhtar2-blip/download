@@ -179,9 +179,18 @@ class DownloadImpossibleError(RuntimeError):
     wasteful video->audio retry that would hit the SAME dead CDN.
     """
 
-    def __init__(self, message: str, *, empty_file: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        empty_file: bool = False,
+        bot_check: bool = False,
+        format_exhausted: bool = False,
+    ):
         super().__init__(message)
-        self.empty_file = empty_file
+        self.empty_file = bool(empty_file)
+        self.bot_check = bool(bot_check)
+        self.format_exhausted = bool(format_exhausted)
 
 
 def _platform(url: str) -> str:
