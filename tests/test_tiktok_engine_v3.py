@@ -322,3 +322,84 @@ def test_caller_pinned_user_agent_is_never_rewritten() -> None:
         tk._safe_get("https://cdn.example/v.mp4", timeout=3,
                      headers={"User-Agent": tk.MOBILE_UA})
     assert seen and all(ua == tk.MOBILE_UA for ua in seen)
+
+
+# --- v3.2: optional signed tier must never be load-bearing ----------------
+
+def test_signed_tier_is_skipped_entirely_when_not_configured(monkeypatch) -> None:
+    monkeypatch.delenv("TIKTOK_SIGNED_ENDPOINT", raising=False)
+    monkeypatch.delenv("TIKTOK_SIGNED_CMD", raising=False)
+    assert tk.tiktok_signed.available() is False
+    assert tk.tiktok_signed.fetch(VIDEO_URL) is None
+
+
+def test_resolve_still_answers_when_the_signed_tier_fails(monkeypatch) -> None:
+    import time as _time
+
+    tk.clear_cache()
+    monkeypatch.setenv("TIKTOK_SIGNED_ENDPOINT", "http://127.0.0.1:9/sign")
+
+    def exploding(url, timeout=2.0):
+        raise RuntimeError("signer is down")
+
+    with patch.object(tk.tiktok_signed, "fetch", side_effect=exploding), \
+         patch.object(tk, "PROVIDERS", [("stub", lambda u: _stub(u))]), \
+         patch.object(tk, "expand_tiktok_url_detail", return_value=(VIDEO_URL, None)), \
+         patch.object(tk, "_probe_media_url", return_value=(True, 2_000_000, "video/mp4")), \
+         patch.object(tk, "probe_mp4_dimensions", return_value=(1080, 1920)):
+        start = _time.monotonic()
+        data = tk.scrape_tiktok(VIDEO_URL)
+        elapsed = _time.monotonic() - start
+    assert data["play_url"], "the ordinary ladder must still answer"
+    assert elapsed < 2.5, elapsed
+
+
+def test_slow_signed_tier_never_delays_the_answer(monkeypatch) -> None:
+    import time as _time
+
+    tk.clear_cache()
+    monkeypatch.setenv("TIKTOK_SIGNED_ENDPOINT", "http://127.0.0.1:9/sign")
+
+    def slow(url, timeout=2.0):
+        _time.sleep(3)
+        return {"desc": "too late"}
+
+    with patch.object(tk.tiktok_signed, "fetch", side_effect=slow), \
+         patch.object(tk, "PROVIDERS", [("stub", lambda u: _stub(u))]), \
+         patch.object(tk, "expand_tiktok_url_detail", return_value=(VIDEO_URL, None)), \
+         patch.object(tk, "_probe_media_url", return_value=(True, 2_000_000, "video/mp4")), \
+         patch.object(tk, "probe_mp4_dimensions", return_value=(1080, 1920)):
+        start = _time.monotonic()
+        data = tk.scrape_tiktok(VIDEO_URL)
+        elapsed = _time.monotonic() - start
+    assert data["play_url"]
+    assert elapsed < 2.5, elapsed
+
+
+def test_signed_tier_result_is_used_when_it_arrives_in_time(monkeypatch) -> None:
+    tk.clear_cache()
+    monkeypatch.setenv("TIKTOK_SIGNED_ENDPOINT", "http://127.0.0.1:9/sign")
+    item = {
+        "id": "7716353156585622798",
+        "desc": "signed caption",
+        "author": {"nickname": "NFLonFOX", "uniqueId": "nflonfox"},
+        "video": {
+            "duration": 10000,
+            "width": 1080,
+            "height": 1920,
+            "playAddr": "https://cdn.example/signed.mp4",
+            "bitrateInfo": [{
+                "Bitrate": 2_400_000, "Quality": "hd", "Width": 1080, "Height": 1920,
+                "PlayAddr": {"UrlList": ["https://cdn.example/signed-hd.mp4"]},
+            }],
+        },
+    }
+    with patch.object(tk.tiktok_signed, "fetch", return_value=item), \
+         patch.object(tk, "PROVIDERS", [("stub", lambda u: _stub(u))]), \
+         patch.object(tk, "expand_tiktok_url_detail", return_value=(VIDEO_URL, None)), \
+         patch.object(tk, "_probe_media_url", return_value=(True, 4_000_000, "video/mp4")), \
+         patch.object(tk, "probe_mp4_dimensions", return_value=(1080, 1920)):
+        data = tk.scrape_tiktok(VIDEO_URL)
+    assert data["source"] == "signed_api", data["source"]
+    assert data["bitrate"] == 2_400_000
+    assert [q["label"] for q in data["qualities"]][0] == "1080p"

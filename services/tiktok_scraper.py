@@ -33,6 +33,8 @@ from config.settings import MAX_FILE_SIZE_BYTES
 
 from utils import tls
 
+from services import tiktok_signed
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -1466,9 +1468,41 @@ def resolve_tiktok_ex(url: str) -> dict:
         _cache_put(url, payload, ttl=120)
         return dict(payload)
 
+    # Optional signed tier: runs beside the ladder, never in front of it. It is
+    # checked without waiting, so it cannot slow down a resolve the ladder
+    # already answered - a broken signer costs a log line and nothing else.
+    signed_pool = None
+    signed_future = None
+    if tiktok_signed.available():
+        signed_pool = ThreadPoolExecutor(max_workers=1)
+        signed_future = signed_pool.submit(tiktok_signed.fetch, target, 2.0)
+
     candidates = _run_ladder(PROVIDERS, target, RESOLVE_DEADLINE, errors)
     if not candidates:
         candidates = _run_ladder(SECONDARY_PROVIDERS, target, SECONDARY_TIER_BUDGET, errors)
+
+    if signed_future is not None:
+        try:
+            raw = signed_future.result(timeout=0.05)
+        except Exception:
+            raw = None
+        finally:
+            try:
+                signed_pool.shutdown(wait=False)
+            except Exception:
+                pass
+        if isinstance(raw, dict) and raw:
+            try:
+                signed_result = _from_item(raw)
+            except Exception as exc:
+                logger.info("signed tier: unusable payload (%s)", exc)
+                signed_result = None
+            if signed_result and (signed_result.get("play_url") or signed_result.get("images")):
+                signed_result["source"] = "signed_api"
+                signed_result["webpage_url"] = target
+                score = _score_result(signed_result)
+                candidates.append((score + 40, "signed_api", signed_result))
+                logger.info("signed tier: answered score=%s", score)
 
     if not candidates:
         notes = _take_failure_notes(url) + _take_failure_notes(target)
