@@ -20,6 +20,7 @@ file is always rejected and the engine falls back to the yt-dlp merge path.
 """
 from __future__ import annotations
 
+import html as html_lib
 import json
 import logging
 import os
@@ -544,6 +545,94 @@ def resolve_ninegag(url: str) -> dict[str, Any] | None:
         qualities=None,
         candidates=candidates,
         engine_profile="ninegag-page-og-video",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# TED — hls.ted.com master playlist (measured ladder)
+# --------------------------------------------------------------------------- #
+_TED_MANIFEST_RE = re.compile(r"https://hls\.ted\.com/[^\"'\\ ]+\.m3u8[^\"'\\ ]*")
+
+
+def resolve_ted(url: str) -> dict[str, Any] | None:
+    """Resolve a TED talk from its own HLS master playlist.
+
+    Measured 2026-12-12: a talk page carries the signed hls.ted.com master
+    (…/project_masters/<id>/manifest.m3u8?intro_master_id=…), and that master
+    describes every rendition with its resolution and bandwidth. Reading it gives
+    a measured ladder instead of the single unlabelled "best" row the og:video
+    mining produced.
+    """
+    if "ted.com/talks/" not in (url or ""):
+        return None
+
+    headers = {"Referer": "https://www.ted.com/", "Accept": "text/html,application/xhtml+xml"}
+    html, resolved_url = _fetch_html_variants(url, headers)
+    if not html:
+        return None
+
+    manifests = [m.replace("\\u0026", "&") for m in _TED_MANIFEST_RE.findall(html)]
+    if not manifests:
+        # No master on the page: leave it to the generic path / yt-dlp.
+        return None
+    manifest_url = manifests[0]
+
+    from services import hls as hls_mod
+
+    try:
+        mr = _session().get(manifest_url, headers={"User-Agent": _UA, "Referer": "https://www.ted.com/"}, timeout=25)
+    except Exception as exc:
+        logger.debug("TED manifest fetch failed for %s: %s", url, exc)
+        return None
+    if int(getattr(mr, "status_code", 0) or 0) != 200 or not hls_mod.is_master_playlist(getattr(mr, "text", "")):
+        return None
+
+    variants, _audio = hls_mod.parse_master_playlist(mr.text, manifest_url)
+    rows: list[tuple[int, int, str]] = []
+    seen: set[int] = set()
+    for var in sorted(variants, key=lambda v: (int(v.height or 0), int(v.bandwidth or 0)), reverse=True):
+        height = int(var.height or 0)
+        if not height:
+            continue
+        bucket = 0
+        for std in (144, 240, 360, 480, 720, 1080, 1440, 2160):
+            if height >= std:
+                bucket = std
+        if not bucket or bucket in seen:
+            continue
+        uri = str(getattr(var, "uri", "") or "")
+        if not uri.startswith("http"):
+            continue
+        seen.add(bucket)
+        rows.append((bucket, int(getattr(var, "bandwidth", 0) or 0), uri))
+
+    if not rows:
+        return None
+
+    qualities = [
+        {
+            "label": f"{height}p",
+            "height": height,
+            "format_id": "best",
+            "bitrate_kbps": int(round(bandwidth / 1000)) or None,
+            "measured": True,
+        }
+        for height, bandwidth, _uri in rows
+    ]
+    candidates = [uri for _h, _b, uri in rows] + [manifest_url]
+
+    return _video_payload(
+        url=resolved_url or url,
+        media_id=(re.search(r"project_masters/(\d+)", manifest_url).group(1)
+                  if re.search(r"project_masters/(\d+)", manifest_url) else ""),
+        title=html_lib.unescape(_meta_any(html, "og:title") or "").strip() or None,
+        uploader=_meta_any(html, "og:site_name"),
+        duration=None,
+        platform="TED",
+        thumbnail=_meta_any(html, "og:image"),
+        qualities=qualities,
+        candidates=candidates,
+        engine_profile="ted-hls-master+measured",
     )
 
 

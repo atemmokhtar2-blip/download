@@ -652,6 +652,7 @@ class DzenEngine(EmbedFallbackEngine):
 
 class TedEngine(EmbedFallbackEngine):
     name = "TedEnginePro"
+    resolver_name = "resolve_ted"
     platform_label = "TED"
     domains = ("ted.com", "www.ted.com")
     embed_headers = {"Referer": "https://www.ted.com/"}
