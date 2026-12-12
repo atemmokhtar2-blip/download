@@ -487,6 +487,66 @@ def resolve_peertube(url: str) -> dict[str, Any] | None:
     )
 
 
+# --------------------------------------------------------------------------- #
+# 9GAG — Cloudflare wall from this server
+# --------------------------------------------------------------------------- #
+_NINEGAG_POST_RE = re.compile(r"9gag\.com/gag/([A-Za-z0-9]+)", re.I)
+
+
+def resolve_ninegag(url: str) -> dict[str, Any] | None:
+    """9GAG answers Cloudflare's challenge to this server, so say that.
+
+    Measured 2026-12-12: the post page and every JSON endpoint
+    (/v1/post, /v1/post-tag, /v1/group-posts) answer HTTP 403 with Cloudflare's
+    "Just a moment..." page. There is no unauthenticated surface left, so the
+    engine returns a plain "this platform is blocking us" verdict instead of an
+    empty card. Any media URL the page would have carried stays unreachable.
+    """
+    m = _NINEGAG_POST_RE.search(url or "")
+    if not m:
+        return None
+    post_id = m.group(1)
+
+    headers = {"Referer": "https://9gag.com/", "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"}
+    html, _resolved = _fetch_html_variants(url, headers)
+    if not html:
+        try:
+            probe = _impersonate_get(url, headers={**headers, "User-Agent": _UA}, timeout=20, allow_redirects=True)
+            page_status = int(getattr(probe, "status_code", 0) or 0)
+        except Exception:
+            page_status = 0
+        if page_status in (401, 403, 429, 451) or page_status == 0:
+            return _blocked_payload(url, post_id, "9GAG", "platform_blocked", "ninegag-page+cloudflare")
+        return None
+
+    candidates: list[str] = []
+    for key in ("og:video", "og:video:url", "og:video:secure_url"):
+        value = _unescape_url(_meta_any(html, key))
+        if value and _VIDEO_FILE_RE.search(value) and value not in candidates:
+            candidates.append(value)
+    for value in _video_tag_urls(html):
+        value = _unescape_url(value)
+        if value and _VIDEO_FILE_RE.search(value) and value not in candidates:
+            candidates.append(value)
+    if not candidates:
+        if re.search(r"Just a moment|cf-browser-verification|challenge-platform", html or "", re.I):
+            return _blocked_payload(url, post_id, "9GAG", "platform_blocked", "ninegag-page+cloudflare")
+        return None
+
+    return _video_payload(
+        url=url,
+        media_id=post_id,
+        title=_meta_any(html, "og:title"),
+        uploader=None,
+        duration=None,
+        platform="9GAG",
+        thumbnail=_meta_any(html, "og:image"),
+        qualities=None,
+        candidates=candidates,
+        engine_profile="ninegag-page-og-video",
+    )
+
+
 def resolve_vimeo(url: str) -> dict[str, Any] | None:
     """Resolve a Vimeo video from the player config JSON.
 

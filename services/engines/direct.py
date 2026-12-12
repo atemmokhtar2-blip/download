@@ -587,6 +587,7 @@ class WeiboEngine(EmbedFallbackEngine):
 
 class NineGagEngine(EmbedFallbackEngine):
     name = "NineGagEnginePro"
+    resolver_name = "resolve_ninegag"
     platform_label = "9GAG"
     domains = ("9gag.com", "www.9gag.com", "m.9gag.com")
     embed_headers = {"Referer": "https://9gag.com/"}
@@ -595,6 +596,34 @@ class NineGagEngine(EmbedFallbackEngine):
         "CDN candidate walk with audio verification",
         "yt-dlp fallback",
     )
+
+    async def analyze(self, url: str) -> dict | None:
+        """A Cloudflare wall must reach the user as a sentence, not a blank card."""
+        from services.light_scrapers import resolve_ninegag
+
+        resolved = resolve_ninegag(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "9GAG",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "platform_blocked",
+            "user_message_key": "platform_blocked",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "ninegag-page", "ok": False}],
+            "engine_profile": "ninegag-page+ytdlp",
+        }
 
 
 class Lemon8Engine(EmbedFallbackEngine):

@@ -583,6 +583,10 @@ def _friendly_error(lang: str, info: dict) -> str:
         text = t(lang, "media_unavailable")
         if text and text != "media_unavailable":
             return text
+    if reason == "platform_blocked":
+        # One sentence for any platform that refuses this server, with the name
+        # the result carries, so a new walled engine needs no new copy.
+        return t(lang, "platform_blocked", platform=info.get("platform") or "الموقع")
     if isinstance(reason, str) and reason.startswith(("tiktok_", "ig_", "fb_", "yt_", "tw_", "pin_", "rd_", "sc_", "th_", "vm_", "vimeo_", "rumble_", "odysee_", "lbry_", "tumblr_", "bilibili_")):
         text = t(lang, reason)
         if text and text != reason:
