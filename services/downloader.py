@@ -1204,7 +1204,8 @@ def _has_audio_stream(path: str) -> bool | None:
         return None
 
 
-def _require_audio_or_none(path: str | None, *, source: str = "direct") -> str | None:
+def _require_audio_or_none(path: str | None, *, source: str = "direct",
+                           allow_silent: bool = False) -> str | None:
     """Reject silent or unverifiable video files so callers fall back to yt-dlp merge.
 
     Fail-closed: if we cannot prove the file has an audio stream we drop it.
@@ -1214,6 +1215,12 @@ def _require_audio_or_none(path: str | None, *, source: str = "direct") -> str |
     if not path:
         return None
     has_audio = _has_audio_stream(path)
+    if allow_silent:
+        # An animated GIF is a silent MP4 by definition: silence is the correct
+        # output there. False means "readable video, no audio stream" (that is
+        # exactly the probe's contract); None means unverifiable, which still
+        # fails closed.
+        return path if has_audio is not None else None
     if has_audio is False:
         logger.warning("Rejected %s download without audio stream: %s", source, path)
         _safe_remove(path)
@@ -1345,6 +1352,7 @@ def _prepare_video_for_delivery(
     source: str = "video",
     allow_large: bool = False,
     cancel_check=None,
+    allow_silent: bool = False,
 ) -> str | None:
     """Final guard before Telegram upload/cache: verify audio and optimize MP4.
 
@@ -1363,7 +1371,7 @@ def _prepare_video_for_delivery(
         return None
     if _was_prepared(path):
         return path
-    path = _require_audio_or_none(path, source=source)
+    path = _require_audio_or_none(path, source=source, allow_silent=allow_silent)
     if not path:
         return None
     result = path if allow_large else _remux_mp4_faststart(path, cancel_check=cancel_check)
@@ -1379,6 +1387,7 @@ async def prepare_video_async(
     allow_large: bool = False,
     cancel_check=None,
     loop: asyncio.AbstractEventLoop | None = None,
+    allow_silent: bool = False,
 ) -> str | None:
     """Non-blocking twin of :func:`_prepare_video_for_delivery`.
 
@@ -1401,6 +1410,7 @@ async def prepare_video_async(
             path,
             source=source,
             allow_large=allow_large,
+            allow_silent=allow_silent,
             cancel_check=cancel_check,
         ),
     )

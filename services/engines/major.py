@@ -772,10 +772,19 @@ class TwitterEngine(PlatformEngine):
 
         _add(play_url, "cached-play-url", 9999)
         resolved_url = url
+        silent_ok = False
         try:
             meta = await loop.run_in_executor(get_executor(), scrape_twitter, url)
             if meta:
                 resolved_url = meta.get("webpage_url") or normalize_twitter_url(url)
+                silent_ok = bool(meta.get("silent_ok"))
+                # Honour the quality the user actually tapped: every X quality
+                # row carries its own variant URL, so a 240p request must not
+                # walk straight into the 1080p variant.
+                for q in meta.get("qualities") or []:
+                    if str(q.get("label") or "") == str(quality_label or "") and q.get("url"):
+                        _add(q.get("url"), "twitter:chosen-quality", 99999)
+                        break
                 _add(
                     meta.get("play_url"),
                     meta.get("source") or "twitter-best",
@@ -823,7 +832,10 @@ class TwitterEngine(PlatformEngine):
                         "xdl-twitter",
                     )
                 direct_path = await downloader.prepare_video_async(
-                    direct_path, source=f"twitter-direct:{source}", cancel_check=cancel_check
+                    direct_path,
+                    source=f"twitter-direct:{source}",
+                    cancel_check=cancel_check,
+                    allow_silent=silent_ok,
                 )
                 if direct_path:
                     return direct_path
@@ -837,6 +849,10 @@ class TwitterEngine(PlatformEngine):
 
         # Final fallbacks through page URLs: the canonical URL plus the public
         # vxtwitter/fxtwitter mirrors, whose extractors stay unauthenticated.
+        # An animated GIF is silent by definition, so the audio-guarded page
+        # path can never deliver it — the direct candidate above is its path.
+        if silent_ok:
+            raise RuntimeError("The animated GIF could not be downloaded from its direct CDN URL.")
         for page_url in dict.fromkeys([
             resolved_url,
             url,

@@ -32,7 +32,7 @@ def test_allow_large_still_runs_platform_engine(monkeypatch):
             engine_calls.append(url)
             return "/tmp/verified.mp4"
 
-    def fake_prepare(path, *, source="video", allow_large=False, cancel_check=None):
+    def fake_prepare(path, *, source="video", allow_large=False, cancel_check=None, **kwargs):
         # allow_large must be forwarded so an oversized engine result skips the
         # size-enforcing faststart remux and can be split later.
         assert allow_large is True
