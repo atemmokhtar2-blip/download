@@ -217,6 +217,39 @@ class TumblrEngine(EmbedFallbackEngine):
         "yt-dlp fallback",
     )
 
+    async def analyze(self, url: str) -> dict | None:
+        """Tumblr's pages are walled from this server; say which case it is.
+
+        Measured 2026-12-12: every tumblr.com page fetch answers 403 while the
+        oEmbed endpoint answers 200, so the old resolver returned None and the
+        bot answered with the generic "analysis failed".
+        """
+        from services.light_scrapers import resolve_tumblr
+
+        resolved = resolve_tumblr(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Tumblr",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "tumblr_blocked",
+            "user_message_key": "tumblr_blocked",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "tumblr-oembed", "ok": False}],
+            "engine_profile": "tumblr-oembed+page+ytdlp",
+        }
+
 
 class ImgurEngine(EmbedFallbackEngine):
     """Imgur: direct mp4 resolver for video/GIF posts; images stay on yt-dlp."""

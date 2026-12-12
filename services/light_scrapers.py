@@ -578,7 +578,21 @@ def _coub_id(url: str) -> str | None:
 
 
 def resolve_coub(url: str) -> dict[str, Any] | None:
-    """Resolve a Coub loop from the public API v2 html5 file_versions."""
+    """Resolve a Coub loop from the public API v2 html5 file_versions.
+
+    Coub ships its picture and its sound as separate files: measured
+    2026-12-12, coub-hd.mp4 (1920x1080) and coub-sd.mp4 (1280x720) each carry
+    exactly one video stream and NO audio, and the audio lives in a separate
+    coub-audio-med.mp3. A per-resolution ladder built from those mp4s would
+    therefore advertise silent videos, which the audio guard then drops.
+
+    So this resolver deliberately offers the mp4s as download candidates and no
+    quality ladder: the download layer's yt-dlp fallback fetches the same loop
+    and merges the audio track, which is the only correct single file Coub
+    allows today. When a direct mp4+mp3 merge exists in the download layer, the
+    ladder can be built from dimensions.big / dimensions.med and the file sizes
+    the API already publishes.
+    """
     coub_id = _coub_id(url)
     if not coub_id:
         return None
@@ -1164,6 +1178,7 @@ def resolve_tumblr(url: str) -> dict[str, Any] | None:
     title: str | None = None
     thumbnail: str | None = None
     uploader: str | None = None
+    oembed_html = ""
 
     def add(value: str | None) -> None:
         value = _unescape_url(value)
@@ -1180,7 +1195,8 @@ def resolve_tumblr(url: str) -> dict[str, Any] | None:
                     title = payload.get("title")
                     uploader = payload.get("author_name")
                     thumbnail = payload.get("thumbnail_url")
-                    for value in _collect_media_urls_from_html(payload.get("html") or ""):
+                    oembed_html = payload.get("html") or ""
+                    for value in _collect_media_urls_from_html(oembed_html):
                         add(value)
     except Exception as exc:
         logger.debug("Tumblr oEmbed fetch failed for %s: %s", url, exc)
@@ -1193,6 +1209,21 @@ def resolve_tumblr(url: str) -> dict[str, Any] | None:
             add(value)
 
     if not candidates:
+        # Measured 2026-12-12: every tumblr.com page fetch from this server
+        # answers 403, while the oEmbed endpoint still answers 200. Two very
+        # different things hide behind "no candidates": the page is walled, or
+        # the post simply plays a video hosted somewhere else.
+        try:
+            probe = _impersonate_get(url, headers={**headers, "User-Agent": _UA}, timeout=20, allow_redirects=True)
+            page_status = int(getattr(probe, "status_code", 0) or 0)
+        except Exception:
+            page_status = 0
+        if page_status in (401, 403, 429, 451):
+            return _blocked_payload(url, "", "Tumblr", "tumblr_blocked", "tumblr-oembed+page-blocked")
+        if re.search(r"(youtube\.com/embed|player\.vimeo\.com|youtu\.be/)", oembed_html or "", re.I):
+            verdict = _blocked_payload(url, "", "Tumblr", "tumblr_external_embed", "tumblr-oembed+external-embed")
+            verdict["media_type"] = "unknown"
+            return verdict
         return None
 
     candidates = sorted(candidates, key=_rank_candidate, reverse=True)[:12]
