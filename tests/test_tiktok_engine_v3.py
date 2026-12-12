@@ -235,3 +235,90 @@ def test_audio_download_uses_the_direct_sound_file(tmp_path) -> None:
         path = tk.download_tiktok_audio_direct("https://v16-ies-music.tiktokcdn-us.com/a.mp3",
                                                str(tmp_path / "aud"))
     assert path and Path(path).exists()
+
+
+# --- v3.1: measured quality, rotating identity ------------------------------
+
+def test_renditions_come_from_measured_streams_not_labels() -> None:
+    tk.clear_cache()
+    video = _stub(VIDEO_URL)
+    video["duration"] = 10
+    video["alternate_play_urls"] = ["https://cdn.example/v720.mp4", "https://cdn.example/v576.mp4"]
+    sizes = {"https://cdn.example/v.mp4": 2_000_000,
+             "https://cdn.example/v720.mp4": 3_000_000,
+             "https://cdn.example/v576.mp4": 1_500_000}
+    dims = {"https://cdn.example/v.mp4": (1080, 1920),
+            "https://cdn.example/v720.mp4": (720, 1280),
+            "https://cdn.example/v576.mp4": (576, 1024)}
+    with patch.object(tk, "PROVIDERS", [("stub", lambda u: video)]), \
+         patch.object(tk, "expand_tiktok_url_detail", return_value=(VIDEO_URL, None)), \
+         patch.object(tk, "_probe_media_url",
+                      side_effect=lambda u: (True, sizes.get(u, 0), "video/mp4")), \
+         patch.object(tk, "probe_mp4_dimensions",
+                      side_effect=lambda u: dims.get(u, (0, 0))):
+        data = tk.scrape_tiktok(VIDEO_URL)
+    labels = [q["label"] for q in data["qualities"]]
+    assert labels[:3] == ["1080p", "720p", "576p"], labels
+    assert labels[-1] == "best"
+    bitrates = {q["label"]: q["bitrate"] for q in data["qualities"] if q.get("bitrate")}
+    assert bitrates["1080p"] == 1_600_000  # 2 MB over 10s, measured not guessed
+    assert data["bitrate"] == 1_600_000
+
+
+def test_fingerprints_are_distinct_and_rotated() -> None:
+    assert len(tk.FINGERPRINTS) >= 3
+    uas = {fp["ua"] for fp in tk.FINGERPRINTS}
+    assert len(uas) == len(tk.FINGERPRINTS)
+    for fp in tk.FINGERPRINTS:
+        headers = tk.fingerprint_headers(fp)
+        assert headers["User-Agent"] == fp["ua"]
+        assert headers["sec-ch-ua-platform"].startswith('"')
+    seen = {tk.FINGERPRINTS.index(tk.pick_fingerprint(exclude=0)) for _ in range(40)}
+    assert 0 not in seen, "the excluded fingerprint must never be reused on retry"
+
+
+def test_blocked_request_is_retried_with_a_different_fingerprint() -> None:
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+    calls = []
+
+    def fake_tls_get(url, headers=None, **kwargs):
+        calls.append(headers.get("User-Agent"))
+        return Resp(403 if len(calls) == 1 else 200)
+
+    class DeadSession:
+        headers = {}
+
+        def get(self, *a, **k):
+            raise RuntimeError("plain requests transport blocked")
+
+    with patch.object(tk.tls, "get", side_effect=fake_tls_get), \
+         patch.object(tk, "_session", return_value=DeadSession()):
+        r = tk._safe_get("https://www.tiktok.com/api/x", timeout=5)
+    assert r is not None and r.status_code == 200
+    assert len(calls) == 2 and calls[0] != calls[1]
+
+
+def test_caller_pinned_user_agent_is_never_rewritten() -> None:
+    class Resp:
+        status_code = 403
+
+    seen = []
+
+    def fake_tls_get(url, headers=None, **kwargs):
+        seen.append(headers.get("User-Agent"))
+        return Resp()
+
+    class DeadSession:
+        headers = {}
+
+        def get(self, *a, **k):
+            raise RuntimeError("plain requests transport blocked")
+
+    with patch.object(tk.tls, "get", side_effect=fake_tls_get), \
+         patch.object(tk, "_session", return_value=DeadSession()):
+        tk._safe_get("https://cdn.example/v.mp4", timeout=3,
+                     headers={"User-Agent": tk.MOBILE_UA})
+    assert seen and all(ua == tk.MOBILE_UA for ua in seen)

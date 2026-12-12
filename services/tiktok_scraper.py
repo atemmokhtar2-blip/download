@@ -51,6 +51,60 @@ ANDROID_UA = (
 )
 USER_AGENTS = [MOBILE_UA, DESKTOP_UA, ANDROID_UA]
 
+# Realistic, internally consistent fingerprints. One blocked combination must
+# not kill the request, so callers rotate through these on retry.
+FINGERPRINTS = [
+    {
+        "ua": DESKTOP_UA,
+        "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "platform": "Win32",
+        "screen": ("1920", "1080"),
+    },
+    {
+        "ua": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"),
+        "sec-ch-ua": '"Chromium";v="130", "Not?A_Brand";v="99", "Google Chrome";v="130"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"macOS"',
+        "platform": "MacIntel",
+        "screen": ("2560", "1440"),
+    },
+    {
+        "ua": ("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36"),
+        "sec-ch-ua": '"Chromium";v="129", "Not?A_Brand";v="8", "Google Chrome";v="129"',
+        "sec-ch-ua-mobile": "?1",
+        "sec-ch-ua-platform": '"Android"',
+        "platform": "Linux armv8l",
+        "screen": ("412", "915"),
+    },
+    {
+        "ua": MOBILE_UA,
+        "sec-ch-ua": '"Safari";v="17", "Not_A Brand";v="99"',
+        "sec-ch-ua-mobile": "?1",
+        "sec-ch-ua-platform": '"iOS"',
+        "platform": "iPhone",
+        "screen": ("390", "844"),
+    },
+]
+
+
+def pick_fingerprint(exclude: Optional[int] = None) -> dict:
+    """Rotate fingerprints so a blocked combination is not reused immediately."""
+    choices = [i for i in range(len(FINGERPRINTS)) if i != exclude] or [0]
+    return FINGERPRINTS[random.choice(choices)]
+
+
+def fingerprint_headers(fp: dict) -> dict:
+    return {
+        "User-Agent": fp["ua"],
+        "sec-ch-ua": fp["sec-ch-ua"],
+        "sec-ch-ua-mobile": fp["sec-ch-ua-mobile"],
+        "sec-ch-ua-platform": fp["sec-ch-ua-platform"],
+    }
+
 PROVIDER_TIMEOUT = 8          # per provider request
 RESOLVE_DEADLINE = 10         # hard wall-clock budget for the whole resolve
 SECONDARY_TIER_BUDGET = 6     # extra budget for the HTML-mirror tier
@@ -140,28 +194,47 @@ def _session(ua: str = DESKTOP_UA) -> requests.Session:
 
 
 def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
-    """GET with Chrome TLS impersonation (curl_cffi), plain requests fallback."""
+    """GET with Chrome TLS impersonation, rotating fingerprints on a block.
+
+    The caller's own headers always win, so download paths that pin a UA are
+    untouched. When the caller does not pin one, a rejected attempt is retried
+    with a different realistic fingerprint instead of the same blocked one.
+    """
     timeout = kwargs.pop("timeout", PROVIDER_TIMEOUT)
     session = kwargs.pop("session", None)
     headers = kwargs.pop("headers", None)
-    hdrs = {}
+    base = {}
     if session is not None and getattr(session, "headers", None):
-        hdrs.update(dict(session.headers))
+        base.update(dict(session.headers))
     if headers:
-        hdrs.update(headers)
-    hdrs.setdefault("User-Agent", DESKTOP_UA)
-    try:
-        r = tls.get(url, headers=hdrs, timeout=timeout, allow_redirects=True, **kwargs)
-        if r is not None:
-            return r
-    except Exception:
-        pass
-    try:
-        s = session or _session()
-        return s.get(url, timeout=timeout, allow_redirects=True, headers=headers, **kwargs)
-    except Exception as e:
-        logger.debug("GET fail %s: %s", url[:70], e)
-        return None
+        base.update(headers)
+    caller_pinned_ua = bool(base.get("User-Agent"))
+    attempts = 1 if caller_pinned_ua else 2
+    used = None
+    last = None
+    for attempt in range(attempts):
+        hdrs = dict(base)
+        if not caller_pinned_ua:
+            fp = pick_fingerprint(exclude=used)
+            used = FINGERPRINTS.index(fp)
+            hdrs.update(fingerprint_headers(fp))
+        hdrs.setdefault("User-Agent", DESKTOP_UA)
+        try:
+            r = tls.get(url, headers=hdrs, timeout=timeout, allow_redirects=True, **kwargs)
+            if r is not None and getattr(r, "status_code", 0) not in (403, 429):
+                return r
+            last = r
+        except Exception:
+            pass
+        try:
+            s = session or _session()
+            r2 = s.get(url, timeout=timeout, allow_redirects=True, headers=hdrs, **kwargs)
+            if r2 is not None and getattr(r2, "status_code", 0) not in (403, 429):
+                return r2
+            last = r2 or last
+        except Exception as e:
+            logger.debug("GET fail %s (attempt %s): %s", url[:70], attempt + 1, e)
+    return last
 
 
 def _safe_post(url: str, **kwargs) -> Optional[requests.Response]:
@@ -382,8 +455,14 @@ def _probe_media_url(url: str) -> tuple[bool, int, str]:
         return False, 0, ""
     try:
         ctype = (r.headers.get("Content-Type") or "").lower()
-        raw_len = str(r.headers.get("Content-Length") or "0")
-        size = int(raw_len) if raw_len.isdigit() else 0
+        size = 0
+        content_range = str(r.headers.get("Content-Range") or "")
+        m = re.search(r"/(\d+)\s*$", content_range)
+        if m:
+            size = int(m.group(1))
+        if not size:
+            raw_len = str(r.headers.get("Content-Length") or "0")
+            size = int(raw_len) if raw_len.isdigit() else 0
         ok = getattr(r, "status_code", 0) in (200, 206) and "text/html" not in ctype \
             and "application/json" not in ctype
         return ok, size, ctype
@@ -607,6 +686,42 @@ def _from_item(item: dict) -> dict:
             play_urls.extend(_addr_urls(val))
     play_urls = _rank_play_urls(play_urls)
 
+    # Every rendition TikTok publishes, with its real bitrate and resolution.
+    renditions: list = []
+    for entry in (video.get("bitrateInfo") or video.get("bit_rate") or []):
+        if not isinstance(entry, dict):
+            continue
+        urls = _addr_urls(entry.get("PlayAddr") or entry.get("play_addr")
+                          or entry.get("playAddr") or entry.get("play_addr_265"))
+        if not urls:
+            continue
+        try:
+            bitrate = int(entry.get("Bitrate") or entry.get("bit_rate") or 0)
+        except Exception:
+            bitrate = 0
+        try:
+            rw = int(entry.get("Width") or 0)
+            rh = int(entry.get("Height") or 0)
+        except Exception:
+            rw = rh = 0
+        if rw > 10000 or rh > 10000:  # TikTok sometimes reports x10000
+            rw, rh = rw // 10000, rh // 10000
+        renditions.append({
+            "url": urls[0],
+            "urls": urls,
+            "bitrate": bitrate,
+            "width": rw,
+            "height": rh,
+            "quality": str(entry.get("Quality") or entry.get("GearName") or ""),
+            "codec": str(entry.get("CodecType") or entry.get("codec_type") or ""),
+        })
+    if renditions:
+        # Best = highest resolution first, then the highest real bitrate.
+        renditions.sort(key=lambda r: (min(r["height"] or 0, r["width"] or 0), r["bitrate"]),
+                        reverse=True)
+        play_urls = _rank_play_urls([r["url"] for r in renditions] +
+                                    [u for r in renditions for u in r["urls"]] + play_urls)
+
     author = item.get("author") or {}
     author_name = author.get("nickname") or item.get("authorName") or ""
     handle = author.get("uniqueId") or author.get("unique_id") or ""
@@ -679,6 +794,12 @@ def _from_item(item: dict) -> dict:
         post_id=str(item.get("id") or item.get("aweme_id") or ""),
     )
     result["alternate_play_urls"] = play_urls[1:10]
+    result["renditions"] = renditions
+    if renditions:
+        result["bitrate"] = renditions[0]["bitrate"]
+        if not result.get("height") and renditions[0]["height"]:
+            result["height"] = renditions[0]["height"]
+            result["width"] = renditions[0]["width"]
     return result
 
 
@@ -1263,9 +1384,14 @@ def _merge_metadata(best: dict, others: list) -> dict:
         for field in fill_str:
             if not best.get(field) and other.get(field):
                 best[field] = other[field]
-        for field in ("duration", "width", "height", "size", "music_url", "create_time"):
+        for field in ("duration", "width", "height", "size", "music_url", "create_time",
+                      "bitrate"):
             if not best.get(field) and other.get(field):
                 best[field] = other[field]
+        # Renditions carry real bitrate/resolution even when the winning
+        # provider (e.g. tikwm) reports neither.
+        if not best.get("renditions") and other.get("renditions"):
+            best["renditions"] = other["renditions"]
         if not best.get("stats") and other.get("stats"):
             best["stats"] = other["stats"]
         if not best.get("images") and other.get("images"):
@@ -1275,6 +1401,29 @@ def _merge_metadata(best: dict, others: list) -> dict:
     if best.get("title") in (None, "", "TikTok Video") and best.get("handle"):
         best["title"] = f"TikTok @{best['handle']}"
     return best
+
+
+def _measure_renditions(result: dict, limit: int = 3) -> list:
+    """Measure the streams we actually hold: resolution from the mp4 header,
+    bitrate from the CDN's real byte size over the clip duration."""
+    urls = []
+    for candidate in [result.get("play_url")] + list(result.get("alternate_play_urls") or []):
+        if candidate and candidate not in urls and not _looks_watermarked(str(candidate)):
+            urls.append(str(candidate))
+    duration = int(result.get("duration") or 0)
+    out: list = []
+    for url in urls[:limit]:
+        ok, size, _ctype = _probe_media_url(url)
+        if not ok:
+            continue
+        width, height = probe_mp4_dimensions(url)
+        bitrate = int(size * 8 / duration) if size and duration else 0
+        if not height and not bitrate:
+            continue
+        out.append({"url": url, "width": width, "height": height, "bitrate": bitrate})
+    out.sort(key=lambda r: (min(r.get("height") or 0, r.get("width") or 0) or r.get("height") or 0,
+                            r.get("bitrate") or 0), reverse=True)
+    return out
 
 
 def _build_download_candidates(candidates: list) -> list:
@@ -1351,6 +1500,10 @@ def resolve_tiktok_ex(url: str) -> dict:
         width, height = probe_mp4_dimensions(str(result["play_url"]))
         if height:
             result["width"], result["height"] = width, height
+    if not result.get("renditions"):
+        result["renditions"] = _measure_renditions(result)
+    if result.get("renditions") and not result.get("bitrate"):
+        result["bitrate"] = int(result["renditions"][0].get("bitrate") or 0)
     result["provider_score"] = score
     result["provider_candidates"] = [
         {"provider": n, "score": s, "source": r.get("source"),
@@ -1379,9 +1532,31 @@ def resolve_tiktok(url: str) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 def _qualities_for(data: dict) -> list:
-    """Real quality options only: a height we actually know about."""
+    """Real quality options only: heights we actually know about."""
     if (data.get("media_type") or "video") != "video":
         return []
+    renditions = data.get("renditions") or []
+    if renditions:
+        seen = set()
+        out = []
+        for r in renditions:
+            short = min(r.get("height") or 0, r.get("width") or 0) or r.get("height") or 0
+            if short < 360 or short in seen:
+                continue
+            seen.add(short)
+            label = "1080p" if short >= 1000 else ("720p" if short >= 700 else f"{short}p")
+            out.append({
+                "label": label,
+                "format_id": "best",
+                "has_audio": True,
+                "bitrate": r.get("bitrate") or 0,
+                "play_url": r.get("url") or "",
+            })
+        if out:
+            out.sort(key=lambda q: (int(q["label"].rstrip("p")) if q["label"].endswith("p") else 0),
+                     reverse=True)
+            out.append({"label": "best", "format_id": "best", "has_audio": True})
+            return out
     height = int(data.get("height") or 0)
     width = int(data.get("width") or 0)
     if height and width:
@@ -1468,6 +1643,8 @@ def scrape_tiktok(url: str) -> dict:
         "provider_score": data.get("provider_score"),
         "provider_candidates": data.get("provider_candidates") or [],
         "download_candidates": data.get("download_candidates") or [],
+        "bitrate": int(data.get("bitrate") or 0),
+        "renditions": data.get("renditions") or [],
         "error_reason": None,
     }
 
