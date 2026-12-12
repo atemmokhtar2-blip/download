@@ -262,6 +262,125 @@ def _blocked_payload(url: str, media_id: str, platform: str, code: str, profile:
     }
 
 
+# --------------------------------------------------------------------------- #
+# Mastodon — public status API (media_attachments carry the real files)
+# --------------------------------------------------------------------------- #
+_MASTODON_STATUS_RE = re.compile(
+    r"https?://(?P<host>[^/]+)/(?:@[^/]+|users/[^/]+)/"
+    r"(?:statuses/)?(?P<sid>\d{5,25})",
+    re.I,
+)
+
+
+def resolve_mastodon(url: str) -> dict[str, Any] | None:
+    """Resolve a Mastodon post through its instance's public status API.
+
+    Mastodon pages are JS shells, but every instance answers
+    /api/v1/statuses/<id> for a public post without a token, and that payload
+    carries media_attachments with the real file URL plus meta.original
+    (width, height, frame rate). So the media and its measured size come from
+    the server, not from scraping the page.
+    """
+    m = _MASTODON_STATUS_RE.search(url or "")
+    if not m:
+        return None
+    host = m.group("host")
+    status_id = m.group("sid")
+
+    s = _session()
+    s.headers.update({"Accept": "application/json"})
+    try:
+        r = s.get(f"https://{host}/api/v1/statuses/{status_id}", timeout=20)
+        if int(getattr(r, "status_code", 0) or 0) != 200:
+            return None
+        data = r.json()
+    except Exception as exc:
+        logger.debug("Mastodon status fetch failed for %s: %s", url, exc)
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    attachments = [a for a in (data.get("media_attachments") or []) if isinstance(a, dict)]
+    if not attachments:
+        return None
+
+    account = data.get("account") if isinstance(data.get("account"), dict) else {}
+    uploader = account.get("acct") or account.get("display_name")
+    title = re.sub(r"<[^>]+>", " ", str(data.get("content") or ""))
+    title = re.sub(r"\s+", " ", title).strip()[:120] or None
+
+    videos = [a for a in attachments if str(a.get("type") or "").lower() in ("video", "gifv")]
+    images = [a for a in attachments if str(a.get("type") or "").lower() == "image"]
+
+    if videos:
+        best = videos[0]
+        media_url = str(best.get("url") or "")
+        if not media_url.startswith("http"):
+            return None
+        original = ((best.get("meta") or {}).get("original") or {})
+        try:
+            width = int(original.get("width") or 0)
+            height = int(original.get("height") or 0)
+        except (TypeError, ValueError):
+            width = height = 0
+        try:
+            duration_s = int(round(float(original.get("duration") or 0))) or None
+        except (TypeError, ValueError):
+            duration_s = None
+        try:
+            bitrate_kbps = int(round(float(original.get("bitrate") or 0) / 1000)) or None
+        except (TypeError, ValueError):
+            bitrate_kbps = None
+        qualities = None
+        if height:
+            qualities = [{
+                "label": f"{height}p",
+                "height": height,
+                "width": width or None,
+                "format_id": "best",
+                "bitrate_kbps": bitrate_kbps,
+                "measured": True,
+            }]
+        payload = _video_payload(
+            url=url,
+            media_id=str(data.get("id") or status_id),
+            title=title,
+            uploader=uploader,
+            duration=duration_s,
+            platform="Mastodon",
+            thumbnail=best.get("preview_url"),
+            qualities=qualities,
+            candidates=[media_url],
+            engine_profile="mastodon-public-status-api",
+        )
+        if payload and isinstance(best.get("description"), str) and best["description"].strip():
+            payload["description"] = best["description"].strip()[:400]
+        return payload
+
+    if images:
+        urls = [str(a.get("url") or "") for a in images if str(a.get("url") or "").startswith("http")]
+        if not urls:
+            return None
+        return {
+            "platform": "Mastodon",
+            "media_type": "album" if len(urls) > 1 else "image",
+            "url": url,
+            "webpage_url": url,
+            "media_id": str(data.get("id") or status_id),
+            "title": title or "Mastodon media",
+            "uploader": uploader,
+            "image_url": urls[0],
+            "images": urls,
+            "album_items": urls,
+            "thumbnail": urls[0],
+            "qualities": [],
+            "engine_profile": "mastodon-public-status-api",
+        }
+
+    return None
+
+
 def resolve_vimeo(url: str) -> dict[str, Any] | None:
     """Resolve a Vimeo video from the player config JSON.
 

@@ -524,6 +524,7 @@ class KakaoTVEngine(EmbedFallbackEngine):
 
 class MastodonEngine(EmbedFallbackEngine):
     name = "MastodonEnginePro"
+    resolver_name = "resolve_mastodon"
     platform_label = "Mastodon"
     domains = (
         "mastodon.social", "mas.to", "mastodon.online", "mstdn.social",
