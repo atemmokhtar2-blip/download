@@ -1973,6 +1973,15 @@ def _finalize_analysis(info: dict | None) -> dict | None:
         return None
     info["qualities"] = normalize_qualities(_collect_quality_candidates(info))
 
+    # Shared guarantee for EVERY engine: a result that carries no media and no
+    # reason is a bug, not a success. Dozens of wrapper engines (the whole
+    # EmbedFallbackEngine family) used to return exactly that, so the bot showed
+    # an empty media card and the user had nothing to tap and nothing to read.
+    if not (info.get("play_url") or info.get("image_url") or info.get("album_items")
+            or info["qualities"]) and not info.get("error_reason"):
+        info["error_reason"] = "media_unavailable"
+        info["user_message_key"] = "media_unavailable"
+
     intel = info.get("intelligence")
     if isinstance(intel, dict):
         qs = info["qualities"]
@@ -2010,6 +2019,26 @@ async def analyze_url(url: str) -> dict | None:
         except Exception as exc:
             logger.warning("Analysis retry failed for %s: %s", url[:120], exc)
             info = None
+    if not info:
+        # Shared guarantee: EVERY link gets a reason. Returning None made the bot
+        # fall back to the generic "analysis failed" with nothing to act on,
+        # which is what every wrapper engine did when its resolver found nothing.
+        info = {
+            "platform": _platform(url),
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "qualities": [],
+            "audio_formats": [],
+            "album_items": [],
+            "image_url": None,
+            "requires_login": False,
+            "error_reason": "media_unavailable",
+            "user_message_key": "media_unavailable",
+            "provider_candidates": [{"provider": "generic", "ok": False}],
+            "engine_profile": "no-provider-returned-media",
+        }
     return _finalize_analysis(info)
 
 
