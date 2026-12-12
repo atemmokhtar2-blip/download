@@ -2660,6 +2660,7 @@ def resolve_kick(url: str) -> dict[str, Any] | None:
         return None
 
     title = thumbnail = uploader = None
+    clip_duration = None
     media_id = slug or clip_id
     try:
         html, _ = _fetch_html_variants(url, {"Referer": "https://kick.com/"})
@@ -2701,8 +2702,17 @@ def resolve_kick(url: str) -> dict[str, Any] | None:
             clip = body.get("clip") if isinstance(body.get("clip"), dict) else body
             if isinstance(clip, dict):
                 media_id = clip.get("id") or clip_id
-                if not title:
+                # The clip's own metadata outranks the channel page's og tags:
+                # measured 2026-12-12 the og:title was "xQc Live Stream - Watch
+                # Live on KICK" while the clip's real title sat in the API.
+                if clip.get("title"):
                     title = clip.get("title")
+                if isinstance(clip.get("thumbnail_url"), str):
+                    thumbnail = clip["thumbnail_url"]
+                try:
+                    clip_duration = int(clip.get("duration") or 0) or None
+                except (TypeError, ValueError):
+                    clip_duration = None
                 for key in ("clip_url", "video_url", "mp4_url", "source", "url"):
                     v = clip.get(key)
                     if v and str(v).startswith("http"):
@@ -2713,17 +2723,55 @@ def resolve_kick(url: str) -> dict[str, Any] | None:
     if not candidates:
         return None
 
+    # Kick clips ship an HLS master (clips.kick.com/.../master.m3u8). Reading it
+    # turns the single "best" row into the renditions Kick actually publishes.
+    qualities = None
+    ladder: list[tuple[int, int, str]] = []
+    manifest_url = next((c for c in candidates if ".m3u8" in c.lower()), None)
+    if manifest_url:
+        try:
+            from services import hls as hls_mod
+
+            mr = _session().get(manifest_url, headers={"Accept": "*/*", "Referer": "https://kick.com/"}, timeout=20)
+            if int(getattr(mr, "status_code", 0) or 0) == 200 and hls_mod.is_master_playlist(getattr(mr, "text", "")):
+                variants, _audio = hls_mod.parse_master_playlist(mr.text, manifest_url)
+                seen: set[int] = set()
+                for var in sorted(variants, key=lambda v: (int(v.height or 0), int(v.bandwidth or 0)), reverse=True):
+                    height = int(var.height or 0)
+                    uri = str(getattr(var, "uri", "") or "")
+                    if not height or not uri.startswith("http") or height in seen:
+                        continue
+                    seen.add(height)
+                    ladder.append((height, int(getattr(var, "bandwidth", 0) or 0), uri))
+        except Exception as exc:
+            logger.debug("Kick manifest read failed for %s: %s", url, exc)
+
+    if ladder:
+        qualities = [
+            {
+                "label": f"{height}p",
+                "height": height,
+                "format_id": "best",
+                "bitrate_kbps": int(round(bandwidth / 1000)) or None,
+                "measured": True,
+            }
+            for height, bandwidth, _uri in ladder
+        ]
+        candidates = [uri for _h, _b, uri in ladder] + candidates
+
     return _video_payload(
         url=url,
         media_id=media_id,
         title=title,
         uploader=uploader,
-        duration=None,
+        duration=clip_duration,
         platform="Kick",
         thumbnail=thumbnail,
-        qualities=None,
+        qualities=qualities,
         candidates=candidates[:8],
-        engine_profile="kick-api-json-playback-url",
+        engine_profile=(
+            "kick-api+measured-ladder" if ladder else "kick-api-json-playback-url"
+        ),
     )
 
 
