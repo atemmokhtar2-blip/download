@@ -2083,15 +2083,38 @@ def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
 
     s = _session()
     s.headers.update({"Accept": "application/json", "Referer": "https://ok.ru/"})
+    data: dict = {}
     try:
         r = s.get(f"https://ok.ru/videoembed/{video_id}", timeout=20)
         if int(getattr(r, "status_code", 0) or 0) != 200:
-            return None
-        data = r.json()
+            return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
+        try:
+            data = r.json()
+        except Exception:
+            # Measured 2026-12-12: videoembed answers HTML now, not JSON, but the
+            # player config is still there inside the data-options attribute
+            # (it lists the mp4 renditions and the HLS playlist).
+            import html as _html
+
+            text = getattr(r, "text", "") or ""
+            m = re.search(r'data-options="([^"]+)"', text)
+            if not m:
+                # The JSON Accept header can get a different surface back; the
+                # player config lives in the plain HTML page.
+                plain = _session().get(
+                    f"https://ok.ru/videoembed/{video_id}",
+                    headers={"Accept": "text/html", "Referer": "https://ok.ru/", "User-Agent": _UA},
+                    timeout=20,
+                )
+                m = re.search(r'data-options="([^"]+)"', getattr(plain, "text", "") or "")
+            if not m:
+                return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
+            data = json.loads(_html.unescape(m.group(1)))
     except Exception as exc:
         logger.debug("Odnoklassniki videoembed fetch failed for %s: %s", url, exc)
-        return None
+        return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
 
+    _OK_NAMES = {"mobile": 144, "lowest": 240, "low": 360, "sd": 480, "hd": 720, "full": 1080}
     rows: list[tuple[int, str]] = []
     for entry in (data.get("videos") or []) if isinstance(data, dict) else []:
         if not isinstance(entry, dict):
@@ -2103,6 +2126,8 @@ def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
             height = int(str(entry.get("quality") or entry.get("height") or "0").strip().strip("p") or 0)
         except (TypeError, ValueError):
             height = 0
+        if not height:
+            height = _OK_NAMES.get(str(entry.get("name") or "").strip().lower(), 0)
         rows.append((height, candidate))
 
     rows.sort(key=lambda row: row[0], reverse=True)
@@ -2115,7 +2140,10 @@ def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
                 labels.append(f"{height}p")
 
     if not candidates:
-        return None
+        # Measured 2026-12-12: the page loads (200) but carries no player data
+        # at all — Odnoklassniki only serves the media to a signed-in session (or outside
+        # this server's region). Say that instead of an empty card.
+        return _blocked_payload(url, "", "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
 
     title = data.get("movie") or data.get("title")
     thumbnail = data.get("thumbnailUrl") or data.get("thumbnail")
@@ -2284,7 +2312,10 @@ def resolve_vk(url: str) -> dict[str, Any] | None:
         add(value)
 
     if not candidates:
-        return None
+        # Measured 2026-12-12: the page loads (200) but carries no player data
+        # at all — VK only serves the media to a signed-in session (or outside
+        # this server's region). Say that instead of an empty card.
+        return _blocked_payload(url, "", "VK", "platform_needs_session", "vk-page+no-session")
 
     candidates = sorted(candidates, key=_rank_candidate, reverse=True)[:12]
     title = _meta_any(html, "og:title")
