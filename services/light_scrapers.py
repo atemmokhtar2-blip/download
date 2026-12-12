@@ -1314,6 +1314,55 @@ def _collect_video_candidates(html: str) -> list[str]:
     return candidates
 
 
+_WALL_MARKERS = re.compile(
+    r"Just a moment|cf-browser-verification|challenge-platform|Enable JavaScript and cookies to continue"
+    r"|Attention Required|Access Denied|risk control",
+    re.I,
+)
+
+_PLATFORM_LABELS = {
+    "likee": "Likee", "kwai": "Kwai", "niconico": "Niconico", "douyin": "Douyin",
+    "xiaohongshu": "Xiaohongshu", "kuaishou": "Kuaishou", "naver": "Naver",
+    "kakao": "KakaoTV", "lemon8": "Lemon8", "dzen": "Dzen", "zen": "Dzen",
+    "afreeca": "AfreecaTV", "soop": "SOOP", "aparat": "Aparat", "fc2": "FC2",
+    "bitchute": "BitChute", "tver": "TVer", "openrec": "OpenRec", "iq": "iQIYI",
+    "iqiyi": "iQIYI", "qq": "Tencent Video", "youku": "Youku", "mgtv": "MangoTV",
+    "sharechat": "ShareChat", "moj": "Moj", "namasha": "Namasha", "rutube": "Rutube",
+    "weibo": "Weibo", "twitch": "Twitch", "chzzk": "CHZZK", "9gag": "9GAG",
+}
+
+
+def _platform_name_from_url(url: str) -> str:
+    """A human platform name from a URL host, for the shared wall verdict."""
+    try:
+        host = (urlparse(url or "").netloc or "").lower()
+    except Exception:
+        host = ""
+    for key, label in _PLATFORM_LABELS.items():
+        if key in host:
+            return label
+    parts = [p for p in host.split(".") if p and p not in ("www", "m", "mobile")]
+    if not parts:
+        return "الموقع"
+    return parts[0].replace("-", " ").title()
+
+
+def _looks_like_a_wall(html: str | None) -> bool:
+    if not html:
+        return False
+    return bool(_WALL_MARKERS.search(html[:6000]))
+
+
+def _page_wall_status(url: str, headers: dict) -> bool:
+    """One probe: did the platform answer with a bot wall status?"""
+    try:
+        probe = _impersonate_get(url, headers={**headers, "User-Agent": _UA}, timeout=20, allow_redirects=True)
+        status = int(getattr(probe, "status_code", 0) or 0)
+    except Exception:
+        return False
+    return status in (401, 403, 412, 429, 451)
+
+
 def resolve_embed_media(url: str, extra_headers: dict | None = None) -> dict[str, Any] | None:
     """World-class generic direct-media resolver for embed/publish pages.
 
@@ -1361,6 +1410,15 @@ def resolve_embed_media(url: str, extra_headers: dict | None = None) -> dict[str
                 candidates.append(value)
 
     if not candidates:
+        # One shared wall check for the whole wrapper family: when the platform
+        # answered with a bot wall (Cloudflare challenge, 403/412/429/451), the
+        # user gets a sentence naming the platform instead of the generic
+        # "analysis failed". Engines with their own resolver keep their own
+        # verdict; this covers the ones that run on the generic path.
+        if _looks_like_a_wall(html) or _page_wall_status(url, headers):
+            return _blocked_payload(
+                url, "", _platform_name_from_url(url), "platform_blocked", "generic+wall-detect"
+            )
         return None
 
     # Dedupe, mp4 first / m3u8 last; keep the highest-resolution hints on top.
