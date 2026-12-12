@@ -18,6 +18,7 @@ from utils import tls
 UA = tls.chrome_ua()
 MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
 TIMEOUT = 14
+_OAUTH_CACHE: dict = {}
 CDN_HINTS = ("v.redd.it", "redd.it", "redditmedia.com", "reddituploads.com", "preview.redd.it", "i.redd.it")
 
 
@@ -45,6 +46,77 @@ def _cookies() -> dict:
     except Exception as exc:
         download_logger.debug("Reddit cookie loading failed: %s", exc)
         return {}
+
+
+# Failure codes (machine readable, prefixed rd_ for _friendly_error).
+RD_NOT_FOUND = "rd_not_found"
+RD_REMOVED = "rd_removed"
+RD_PRIVATE = "rd_private"
+RD_BLOCKED = "rd_blocked"
+RD_RATE_LIMITED = "rd_rate_limited"
+RD_NO_MEDIA = "rd_no_media"
+RD_NOT_A_POST = "rd_not_a_post"
+RD_NETWORK = "rd_network"
+
+
+def _oauth_token() -> str | None:
+    """App-only OAuth token when REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET exist.
+
+    Reddit answers plain unauthenticated JSON requests from datacenter IPs with
+    HTTP 403, which is what the bot's host looks like. The documented fix is an
+    app-only token (client_credentials) against oauth.reddit.com. The tier is
+    inert until those two env vars are set, so nothing here changes behaviour
+    today.
+    """
+    client_id = (os.getenv("REDDIT_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("REDDIT_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        return None
+    cached = _OAUTH_CACHE.get("token")
+    if cached and cached[1] > time.time() + 30:
+        return cached[0]
+    try:
+        import base64
+
+        basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+        resp = requests.post(
+            "https://www.reddit.com/api/v1/access_token",
+            headers={
+                "Authorization": f"Basic {basic}",
+                "User-Agent": UA,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={"grant_type": "client_credentials"},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            download_logger.info("Reddit oauth token HTTP %s", resp.status_code)
+            return None
+        body = resp.json()
+        token = body.get("access_token")
+        ttl = int(body.get("expires_in") or 3600)
+        if token:
+            _OAUTH_CACHE["token"] = (token, time.time() + ttl)
+            return token
+    except Exception as exc:
+        download_logger.info("Reddit oauth token failed: %s", exc)
+    return None
+
+
+def _failure_payload(url: str, code: str, *, providers: list | None = None) -> dict:
+    """Truthful failure instead of the old bare None (which became 'analysis failed')."""
+    return {
+        "platform": "Reddit",
+        "media_type": "unknown",
+        "url": url,
+        "webpage_url": url,
+        "media_id": "",
+        "requires_login": code == RD_PRIVATE,
+        "error_reason": code,
+        "user_message_key": code,
+        "provider_candidates": providers or [],
+        "engine_profile": "reddit-json+ytdlp+oembed+cdn-probe",
+    }
 
 
 def _request_get(
@@ -92,6 +164,15 @@ def _get(url: str, *, mobile: bool = False):
     headers = _headers()
     if mobile:
         headers["User-Agent"] = MOBILE_UA
+    token = _oauth_token()
+    if token:
+        # OAuth surface: same paths, but oauth.reddit.com with a bearer token.
+        oauth_url = url.replace("https://www.reddit.com", "https://oauth.reddit.com")
+        oauth_url = oauth_url.replace("https://old.reddit.com", "https://oauth.reddit.com")
+        headers["Authorization"] = f"Bearer {token}"
+        resp = _request_get(oauth_url, headers=headers)
+        if int(getattr(resp, "status_code", 0) or 0) == 200:
+            return resp
     return _request_get(url, headers=headers)
 
 
@@ -241,8 +322,16 @@ def _extract_post_from_listing(payload: Any) -> dict[str, Any] | None:
 
 def _from_reddit_json(url: str) -> dict[str, Any] | None:
     resp = _get(_json_url(url))
-    if resp.status_code in (401, 403, 451):
-        return {"requires_login": True, "error_reason": "login_required_or_private", "source": "reddit-json"}
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status == 403:
+        # Reddit's datacenter-IP wall: not a private post, not a login problem.
+        return {"error_reason": RD_BLOCKED, "user_message_key": RD_BLOCKED, "source": "reddit-json"}
+    if status == 429:
+        return {"error_reason": RD_RATE_LIMITED, "user_message_key": RD_RATE_LIMITED, "source": "reddit-json"}
+    if status == 404:
+        return {"error_reason": RD_NOT_FOUND, "user_message_key": RD_NOT_FOUND, "source": "reddit-json"}
+    if status in (401, 451):
+        return {"requires_login": True, "error_reason": RD_PRIVATE, "user_message_key": RD_PRIVATE, "source": "reddit-json"}
     if resp.status_code >= 400:
         return None
     try:
@@ -463,8 +552,21 @@ def scrape_reddit(url: str) -> dict[str, Any] | None:
                 candidates.append({"provider": name, "ok": False, "score": -1, "error": str(exc)[:120]})
 
     if not results:
-        return None
+        codes = [c.get("error") for c in candidates if c.get("error")]
+        code = next(
+            (c for c in (RD_PRIVATE, RD_REMOVED, RD_NOT_FOUND, RD_RATE_LIMITED, RD_BLOCKED,
+                         RD_NO_MEDIA, RD_NETWORK) if c in codes),
+            RD_NETWORK,
+        )
+        download_logger.info("Reddit unresolved url=%s codes=%s", normalized, codes)
+        return _failure_payload(normalized, code, providers=candidates)
     best = sorted(results, key=_score_result, reverse=True)[0]
+    # A provider can answer with only a REASON (403 wall, private sub, 404).
+    # That is a failure, not a result: hand back the structured payload so the
+    # bot shows the real message instead of an empty media card.
+    if not (best.get("play_url") or best.get("image_url") or best.get("album_items")):
+        code = best.get("error_reason") or RD_NO_MEDIA
+        return _failure_payload(normalized, code, providers=candidates)
     best["provider_score"] = _score_result(best)
     best["provider_candidates"] = sorted(candidates, key=lambda x: x.get("score", -1), reverse=True)
     best["engine_profile"] = "reddit-json+ytdlp+oembed+cdn-probe"
