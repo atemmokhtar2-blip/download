@@ -2307,7 +2307,7 @@ def resolve_vk(url: str) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- #
 # Snapchat — Spotlight canonical embed og:video
 # --------------------------------------------------------------------------- #
-_SNAP_SPOTLIGHT_RE = re.compile(r"snapchat\.com/spotlight/([A-Za-z0-9]+)", re.I)
+_SNAP_SPOTLIGHT_RE = re.compile(r"snapchat\.com/spotlight/([A-Za-z0-9_\-]{10,})", re.I)
 
 
 def resolve_snapchat(url: str) -> dict[str, Any] | None:
@@ -2329,10 +2329,38 @@ def resolve_snapchat(url: str) -> dict[str, Any] | None:
         canonical,
         {"Referer": "https://www.snapchat.com/"},
     )
+    if not html or not _collect_video_candidates(html):
+        # Measured 2026-12-12: the browser-TLS fetch comes back without the
+        # og:video block on these Spotlight pages, while a plain GET with an
+        # ordinary desktop UA returns the 260 KB page that carries it. So try
+        # that second surface before giving up.
+        try:
+            plain = _session().get(
+                canonical,
+                headers={
+                    "User-Agent": _UA,
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Referer": "https://www.snapchat.com/",
+                },
+                timeout=20,
+            )
+            if int(getattr(plain, "status_code", 0) or 0) == 200 and getattr(plain, "text", ""):
+                html = plain.text
+        except Exception as exc:
+            logger.debug("Snapchat plain fetch failed for %s: %s", url, exc)
     if not html:
         return None
 
-    candidates = [c for c in _collect_video_candidates(html) if c.startswith("http")]
+    candidates: list[str] = []
+    for key in ("og:video:secure_url", "og:video:url", "og:video"):
+        value = _unescape_url(_meta_any(html, key))
+        # Snapchat's CDN URL carries no .mp4 suffix (it is a signed
+        # bolt-gcdn.sc-cdn.net path), so accept any https URL from these tags.
+        if value and value.startswith("http") and value not in candidates:
+            candidates.append(value)
+    for c in _collect_video_candidates(html):
+        if c.startswith("http") and c not in candidates:
+            candidates.append(c)
     if not candidates:
         return None
 
