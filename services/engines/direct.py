@@ -333,9 +333,43 @@ class OdyseeEngine(EmbedFallbackEngine):
     techniques = (
         "LBRY JSON-RPC get() streaming_url (blockchain playback)",
         "og:title/og:image metadata",
+        "CDN probe: a refused stream becomes a plain answer, not a dead link",
         "CDN candidate walk with audio verification",
         "yt-dlp fallback",
     )
+
+    async def analyze(self, url: str) -> dict | None:
+        """A refused odycdn stream must not reach the user as a download.
+
+        Measured 2026-12-12: the LBRY API returns a streaming_url and the CDN
+        answers 401 ("this content cannot be accessed at the moment") or 429
+        from this server, so the old engine offered a link that always fails.
+        """
+        from services.light_scrapers import resolve_odysee
+
+        resolved = resolve_odysee(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Odysee",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "odysee_blocked",
+            "user_message_key": "odysee_blocked",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "lbry-jsonrpc", "ok": False}],
+            "engine_profile": "lbry-jsonrpc+cdn-probe+ytdlp",
+        }
 
 
 class NiconicoEngine(EmbedFallbackEngine):

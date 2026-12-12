@@ -1764,6 +1764,22 @@ def resolve_odysee(url: str) -> dict[str, Any] | None:
     if not streaming_url or not str(streaming_url).startswith("http"):
         return None
 
+    # Measured 2026-12-12: the LBRY API hands back a streaming_url, but the
+    # odycdn CDN then refuses it from this server (401 "this content cannot be
+    # accessed at the moment", 429 "Try again later" with a Referer). Handing
+    # that URL to the user is a dead end, so probe it once and say what happened.
+    try:
+        probe = _session().get(str(streaming_url), headers={"Range": "bytes=0-1023"}, timeout=20, stream=True)
+        status = int(getattr(probe, "status_code", 0) or 0)
+        try:
+            probe.close()
+        except Exception:
+            pass
+    except Exception:
+        status = 0
+    if status in (401, 403, 429, 451):
+        return _blocked_payload(url, claim_id, "Odysee", "odysee_blocked", "lbry-jsonrpc+cdn-probe")
+
     return _video_payload(
         url=url,
         media_id=claim_id,
@@ -1774,7 +1790,7 @@ def resolve_odysee(url: str) -> dict[str, Any] | None:
         thumbnail=thumbnail,
         qualities=None,
         candidates=[str(streaming_url)],
-        engine_profile="lbry-jsonrpc-streaming-url",
+        engine_profile="lbry-jsonrpc-streaming-url+cdn-probe",
     )
 
 
