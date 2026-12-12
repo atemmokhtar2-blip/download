@@ -117,16 +117,31 @@ def normalize_soundcloud_url(url: str) -> str:
     return urlunparse(("https", host or "soundcloud.com", clean_path, "", parsed.query, ""))
 
 
+# Failure codes (machine readable, prefixed sc_ for _friendly_error).
+SC_NOT_FOUND = "sc_not_found"
+SC_PRIVATE = "sc_private"
+SC_GO_PLUS = "sc_go_plus"
+SC_REGION = "sc_region"
+SC_BUSY = "sc_busy"
+SC_NO_AUDIO = "sc_no_audio"
+SC_NOT_A_TRACK = "sc_not_a_track"
+SC_NETWORK = "sc_network"
+
+
 def _classify_error(exc: BaseException) -> dict:
     msg = str(exc)
     low = msg.lower()
-    reason = "extract_failed"
-    if any(token in low for token in ("private", "sign in", "login")):
-        reason = "private_or_login_required"
+    reason = SC_NETWORK
+    if "go+" in low or "go plus" in low or "preview only" in low or "snippet" in low:
+        reason = SC_GO_PLUS
+    elif any(token in low for token in ("private", "sign in", "login")):
+        reason = SC_PRIVATE
     elif any(token in low for token in ("not available", "geo", "region", "country")):
-        reason = "region_or_availability_blocked"
+        reason = SC_REGION
+    elif any(token in low for token in ("429", "rate limit", "too many requests")):
+        reason = SC_BUSY
     elif any(token in low for token in ("removed", "deleted", "not found", "404")):
-        reason = "removed_or_not_found"
+        reason = SC_NOT_FOUND
     return {
         "title": "SoundCloud audio unavailable",
         "uploader": "Unknown",
@@ -141,6 +156,7 @@ def _classify_error(exc: BaseException) -> dict:
         "album_items": [],
         "requires_login": "login" in low or "sign in" in low or "private" in low,
         "error_reason": reason,
+        "user_message_key": reason,
         "error_detail": msg[:300],
         "provider_score": 0,
         "provider_candidates": [{"source": "yt-dlp", "ok": False, "error": msg[:180]}],
