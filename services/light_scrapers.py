@@ -243,6 +243,25 @@ def _vimeo_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _blocked_payload(url: str, media_id: str, platform: str, code: str, profile: str) -> dict[str, Any]:
+    """A clear verdict for a platform that refuses this server outright."""
+    return {
+        "platform": platform,
+        "media_type": "unknown",
+        "url": url,
+        "webpage_url": url,
+        "media_id": media_id,
+        "requires_login": False,
+        "error_reason": code,
+        "user_message_key": code,
+        "qualities": [],
+        "album_items": [],
+        "image_url": None,
+        "provider_candidates": [{"provider": f"{platform.lower()}-resolver", "ok": False, "error": code}],
+        "engine_profile": profile,
+    }
+
+
 def resolve_vimeo(url: str) -> dict[str, Any] | None:
     """Resolve a Vimeo video from the player config JSON.
 
@@ -1335,6 +1354,13 @@ def resolve_rumble(url: str) -> dict[str, Any] | None:
     try:
         r = s.get(f"https://rumble.com/embedJS/u3/?request=video&ver=2&v={video_id}", timeout=20)
         if r.status_code != 200:
+            # Measured 2026-12-12: Rumble answers every server-side request with
+            # Cloudflare's "Just a moment..." challenge (HTTP 403), including the
+            # embedJS endpoint and with browser TLS impersonation. There is no
+            # unauthenticated surface left, so report the wall instead of
+            # returning nothing and letting the bot say "analysis failed".
+            if int(getattr(r, "status_code", 0) or 0) in (403, 429, 503):
+                return _blocked_payload(url, video_id, "Rumble", "rumble_blocked", "rumble-embedjs+cloudflare-challenge")
             return None
         data = r.json()
     except Exception as exc:

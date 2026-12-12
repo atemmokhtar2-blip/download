@@ -285,9 +285,43 @@ class RumbleEngine(EmbedFallbackEngine):
     techniques = (
         "Rumble embedJS JSON (u3 mpeg quality ladder)",
         "oEmbed title/thumbnail augmentation",
+        "Cloudflare wall -> a plain 'blocked' answer instead of an empty card",
         "CDN candidate walk with audio verification",
         "yt-dlp fallback",
     )
+
+    async def analyze(self, url: str) -> dict | None:
+        """Rumble answers this server with Cloudflare's challenge, so say that.
+
+        Measured 2026-12-12: the page and the embedJS endpoint both return 403
+        "Just a moment...", with browser TLS impersonation too. Returning None
+        made the bot answer with the generic "analysis failed".
+        """
+        from services.light_scrapers import resolve_rumble
+
+        resolved = resolve_rumble(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Rumble",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "rumble_blocked",
+            "user_message_key": "rumble_blocked",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "rumble-embedjs", "ok": False}],
+            "engine_profile": "rumble-embedjs+ytdlp",
+        }
 
 
 class OdyseeEngine(EmbedFallbackEngine):
