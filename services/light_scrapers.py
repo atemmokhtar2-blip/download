@@ -1494,6 +1494,21 @@ def resolve_bilibili(url: str) -> dict[str, Any] | None:
     }
     html, resolved_url = _fetch_html_variants(f"https://www.bilibili.com/video/{bvid}", headers)
     if not html:
+        # Measured 2026-12-12: from this server Bilibili answers its risk-control
+        # page / -412 instead of the video page (the same call that works from a
+        # residential IP). Nothing downloadable is behind that, so say it.
+        try:
+            probe = _impersonate_get(
+                f"https://www.bilibili.com/video/{bvid}",
+                headers={**headers, "User-Agent": _UA},
+                timeout=20,
+                allow_redirects=True,
+            )
+            page_status = int(getattr(probe, "status_code", 0) or 0)
+        except Exception:
+            page_status = 0
+        if page_status in (401, 403, 412, 429, 451) or page_status == 0:
+            return _blocked_payload(url, bvid, "Bilibili", "bilibili_blocked", "bilibili-page+risk-control")
         return None
 
     candidates: list[str] = []
@@ -1536,6 +1551,10 @@ def resolve_bilibili(url: str) -> dict[str, Any] | None:
         add(_meta_any(html, key))
 
     if not candidates:
+        # A page that loaded but carries no player state is Bilibili's risk
+        # control too (it serves a challenge page with a 200).
+        if re.search(r"-412|请求错误|risk control|captcha", html or "", re.I):
+            return _blocked_payload(url, bvid, "Bilibili", "bilibili_blocked", "bilibili-page+risk-control")
         return None
 
     candidates = sorted(candidates, key=_rank_candidate, reverse=True)[:12]

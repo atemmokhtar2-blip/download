@@ -189,6 +189,39 @@ class BilibiliEngine(EmbedFallbackEngine):
         "yt-dlp fallback",
     )
 
+    async def analyze(self, url: str) -> dict | None:
+        """Bilibili's risk control must reach the user as a sentence.
+
+        Measured 2026-12-12: the video page and api.bilibili.com both answer
+        Bilibili's risk-control response (-412) from this server, so the
+        resolver found no player state and returned None.
+        """
+        from services.light_scrapers import resolve_bilibili
+
+        resolved = resolve_bilibili(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Bilibili",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "bilibili_blocked",
+            "user_message_key": "bilibili_blocked",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "bilibili-playinfo", "ok": False}],
+            "engine_profile": "bilibili-playinfo+page+ytdlp",
+        }
+
 
 class VkEngine(EmbedFallbackEngine):
     name = "VkEnginePro"
