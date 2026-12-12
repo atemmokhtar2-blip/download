@@ -9,7 +9,7 @@ SQL to production:
   * `?` placeholders        -> `%s`
   * datetime('now')         -> to_char(now() at time zone 'utc', ...)
   * datetime('now','-7 days') / with a ? modifier -> interval arithmetic
-  * date('now') / date(col) -> CURRENT_DATE / (col)::date
+  * date('now') / date(col) -> (now() at time zone 'utc')::date / (col)::date
   * INSERT OR IGNORE        -> INSERT ... ON CONFLICT DO NOTHING
   * INTEGER PRIMARY KEY (AUTOINCREMENT) -> BIGINT / SERIAL PRIMARY KEY
   * every INTEGER           -> BIGINT (Telegram ids exceed int4)
@@ -81,7 +81,7 @@ check("concat days -> make_interval", "make_interval(days => %s)" in out)
 
 # 6) date helpers ----------------------------------------------------------------
 out = T("SELECT COUNT(*) FROM users WHERE date(join_date) = date('now')")
-check("date('now') -> CURRENT_DATE", "CURRENT_DATE" in out)
+check("date('now') -> UTC date", "(now() at time zone 'utc')::date" in out and "CURRENT_DATE" not in out)
 check("date(col) -> (col)::date", "(join_date)::date" in out)
 
 # 7) INSERT OR IGNORE -------------------------------------------------------------

@@ -161,7 +161,11 @@ def _pg_translate(sql: str) -> str:
     # datetime('now')
     s = _RE_DT_NOW.sub(_pg_now(), s)
     # date('now') / date(col)
-    s = _RE_DATE_NOW.sub("CURRENT_DATE", s)
+    # The day boundary must be the same clock the timestamps are written on:
+    # datetime('now') above is UTC, while CURRENT_DATE follows the session
+    # timezone, so mixing them silently miscounted every "today" query for the
+    # hours between local midnight and UTC midnight.
+    s = _RE_DATE_NOW.sub("(now() at time zone 'utc')::date", s)
     s = _RE_DATE_COL.sub(r"(\1)::date", s)
     # INSERT OR IGNORE -> INSERT ... ON CONFLICT DO NOTHING
     if _RE_INSERT_OR_IGNORE.search(s):

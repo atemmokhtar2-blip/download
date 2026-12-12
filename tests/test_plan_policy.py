@@ -143,6 +143,17 @@ def _mk_download(inst_id: int, uid: int, platform: str = "youtube",
          int(inst_id), _ts(days_ago)))
 
 
+def _mk_download_at(inst_id: int, uid: int, ts: str, platform: str = "youtube",
+                    size: int = 1000) -> None:
+    """Insert a download row at an explicit timestamp (no wall-clock guessing)."""
+    pg.execute(
+        "INSERT INTO downloads (user_id, url, title, platform, quality, media_type, "
+        "file_size, instance_id, created_at) "
+        "VALUES (?, ?, 't', ?, '720p', 'video', ?, ?, ?)",
+        (uid, f"https://example.com/{uid}/{platform}", platform, size,
+         int(inst_id), ts))
+
+
 def _setup_module_checks() -> tuple[dict, dict]:
     print("== limits table matches the product spec ==")
     b = pp.limits("basic")
@@ -257,6 +268,21 @@ def _setup_module_checks() -> tuple[dict, dict]:
           pp.daily_limit_reached(int(inst_pro["id"]), USER_A, "pro") is False)
     check("other user unaffected",
           pp.count_downloads_today(int(inst_basic["id"]), USER_B) == 0)
+
+    # The daily counter's day boundary is explicit: it is the UTC day the rows
+    # were written on. Yesterday's last second is NOT today, today's first
+    # second IS — and neither answer depends on when this test happens to run.
+    _now = datetime.now(timezone.utc)
+    _today_start = _now.replace(hour=0, minute=0, second=0, microsecond=0)
+    _yesterday_end = _today_start - timedelta(seconds=1)
+    _mk_download_at(int(inst_basic["id"]), USER_B, _yesterday_end.strftime("%Y-%m-%d %H:%M:%S"))
+    check("last second of yesterday does not count as today",
+          pp.count_downloads_today(int(inst_basic["id"]), USER_B) == 0)
+    _mk_download_at(int(inst_basic["id"]), USER_B, _today_start.strftime("%Y-%m-%d %H:%M:%S"))
+    check("first second of today counts as today",
+          pp.count_downloads_today(int(inst_basic["id"]), USER_B) == 1)
+    # Leave the fixture exactly as the later checks expect it.
+    pg.execute("DELETE FROM downloads WHERE user_id = ?", (USER_B,))
 
     # ------------------------------------------------------------------
     print("== clone bans (scoped to ONE instance) ==")
