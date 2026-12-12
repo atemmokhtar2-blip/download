@@ -825,15 +825,34 @@ def resolve_streamable(url: str) -> dict[str, Any] | None:
     mp4: str | None = None
     title: str | None = None
     thumbnail: str | None = None
-
-    # 1) Public JSON API (no auth) is the cleanest source.
+    # Measured 2026-12-12: api.streamable.com/videos/<code> lists its renditions
+    # with their real pixel size (mp4 1280x720, mp4-mobile 640x360, plus an
+    # original 1920x1080 entry that carries no url), so the heights come from
+    # the platform instead of a single unlabelled "best".
+    ladder: list[tuple[int, int, str]] = []
     try:
         r = s.get(f"https://api.streamable.com/videos/{code}", timeout=15)
         if r.status_code == 200:
             payload = r.json()
-            mp4 = ((payload.get("files") or {}).get("mp4") or {}).get("url")
+            files = payload.get("files") or {}
+            mp4 = ((files.get("mp4") or {}).get("url"))
             title = payload.get("title")
             thumbnail = payload.get("thumbnail_url")
+            for entry in files.values():
+                if not isinstance(entry, dict):
+                    continue
+                file_url = entry.get("url")
+                if not isinstance(file_url, str) or not file_url.startswith("http"):
+                    continue
+                try:
+                    height = int(entry.get("height") or 0)
+                    width = int(entry.get("width") or 0)
+                    size_bytes = int(entry.get("size") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if height <= 0:
+                    continue
+                ladder.append((height, size_bytes, file_url))
     except Exception as exc:
         logger.debug("Streamable API fetch failed for %s: %s", url, exc)
 
@@ -862,6 +881,20 @@ def resolve_streamable(url: str) -> dict[str, Any] | None:
         except Exception as exc:
             logger.debug("Streamable HTML fetch failed for %s: %s", url, exc)
 
+    qualities = None
+    candidates: list[str] = []
+    if ladder:
+        ladder.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        candidates = [row[2] for row in ladder]
+        qualities = [
+            {"label": f"{height}p", "height": height, "format_id": "best", "measured": True}
+            for height, _size, _url in ladder
+        ]
+        if mp4 and mp4 not in candidates:
+            candidates.insert(0, mp4)
+    elif mp4:
+        candidates = [mp4]
+
     return _video_payload(
         url=url,
         media_id=code,
@@ -870,9 +903,11 @@ def resolve_streamable(url: str) -> dict[str, Any] | None:
         duration=None,
         platform="Streamable",
         thumbnail=thumbnail,
-        qualities=None,
-        candidates=[mp4] if mp4 else [],
-        engine_profile="streamable-api+og-video",
+        qualities=qualities,
+        candidates=candidates,
+        engine_profile=(
+            "streamable-api+measured-ladder" if ladder else "streamable-api+og-video"
+        ),
     )
 
 
