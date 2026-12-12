@@ -579,7 +579,7 @@ def _friendly_error(lang: str, info: dict) -> str:
         return t(lang, "region_blocked")
     if reason == "removed_or_not_found":
         return t(lang, "removed_or_not_found")
-    if isinstance(reason, str) and reason.startswith(("tiktok_", "ig_", "fb_")):
+    if isinstance(reason, str) and reason.startswith(("tiktok_", "ig_", "fb_", "yt_")):
         text = t(lang, reason)
         if text and text != reason:
             return text
@@ -1106,25 +1106,23 @@ async def download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ))
         format_exhausted = bool(getattr(e, "format_exhausted", False))
         yt_blocked = bot_check or format_exhausted or "requested format is not available" in _low
-        reason = "cdn_rejected" if empty_cdn else ("youtube_blocked" if yt_blocked else summarize_error(e))
+        reason = (
+            "cdn_rejected" if empty_cdn
+            else ("yt_bot_check" if bot_check else "yt_unavailable" if yt_blocked else summarize_error(e))
+        )
         _log_clone_failure(context, user.id, str(info.get("url") or ""), reason,
                            platform=str(info.get("platform") or ""))
         try:
             if empty_cdn:
                 await _final_edit(edit_fn, t(lang, "cdn_rejected"))
             elif yt_blocked:
-                if bot_check:
+                # Locale-driven: the YouTube codes now have Arabic/English copy.
+                key = "yt_bot_check" if bot_check else "yt_unavailable"
+                msg = t(lang, key)
+                if not msg or msg == key:
                     msg = (
                         "🛡 <b>يوتيوب طلب تسجيل دخول أو تحقّقًا بشريًا لهذا الفيديو.</b>\n"
-                        "البوت لا يستطيع تجاوز هذا الحاجز تلقائيًا.\n\n"
-                        "• جرّب رابطًا آخر\n"
-                        "• أو فعّل الكوكيز/PO token من إعدادات الاستضافة\n"
-                        "• أو أعد المحاولة لاحقًا"
-                    )
-                else:
-                    msg = (
-                        "🛡 <b>الصيغة المطلوبة غير متاحة لهذا الفيديو.</b>\n"
-                        "جرّب جودة أقل أو رابطًا آخر."
+                        "البوت لا يستطيع تجاوز هذا الحاجز تلقائيًا. جرّب رابطًا آخر أو أعد المحاولة لاحقًا."
                     )
                 await _final_edit(edit_fn, msg)
             else:

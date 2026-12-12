@@ -108,6 +108,30 @@ def _standard_height(value) -> int | None:
     return 144
 
 
+def _merge_measured_quality_fields(entry: dict, candidate: dict, height: int) -> None:
+    """Carry MEASURED quality facts through the quality gate.
+
+    The gate exists to drop fake labels (``Best``/``HD``); it must not throw
+    away the measurements an engine already did (real byte size, bitrate,
+    frame rate, container). Those fields drive the quality card and let the
+    bot show "1080p · 42.1 MB · 1.6 Mbps" instead of a bare label.
+    """
+    for key in ("filesize", "bitrate_kbps", "ext", "fps", "tier", "stream_format_id"):
+        value = candidate.get(key)
+        if value not in (None, "", 0) and not entry.get(key):
+            entry[key] = value
+    if candidate.get("measured") is True:
+        entry["measured"] = True
+    size = entry.get("filesize")
+    if size and not entry.get("filesize_text"):
+        try:
+            from utils.helpers import format_size
+
+            entry["filesize_text"] = format_size(int(size))
+        except Exception:
+            entry["filesize_text"] = f"{int(size) // 1024} KB"
+
+
 def normalize_qualities(qualities) -> list:
     """Keep only real, standard video resolutions and drop fake quality rows.
 
@@ -136,12 +160,14 @@ def normalize_qualities(qualities) -> list:
             entry = {"label": label, "format_id": format_id}
             if candidate.get("has_audio") is not None:
                 entry["has_audio"] = bool(candidate.get("has_audio"))
+            _merge_measured_quality_fields(entry, candidate, std)
             buckets[label] = entry
             continue
         if (not entry.get("format_id") or entry.get("format_id") == "best") and format_id != "best":
             entry["format_id"] = format_id
         if entry.get("has_audio") is None and candidate.get("has_audio") is not None:
             entry["has_audio"] = bool(candidate.get("has_audio"))
+        _merge_measured_quality_fields(entry, candidate, std)
 
     ordered = sorted(buckets.values(), key=lambda q: _quality_height(q["label"]))
     if len(ordered) > QUALITY_MAX_ROWS:
@@ -179,9 +205,14 @@ class DownloadImpossibleError(RuntimeError):
     wasteful video->audio retry that would hit the SAME dead CDN.
     """
 
-    def __init__(self, message: str, *, empty_file: bool = False):
+    def __init__(self, message: str, *, empty_file: bool = False, **flags: bool):
         super().__init__(message)
         self.empty_file = empty_file
+        # ``bot_check`` / ``format_exhausted`` are set by the YouTube ladder so
+        # the handler can show the right message. Accepting them here is what
+        # stops a TypeError from swallowing the real reason.
+        for name, value in flags.items():
+            setattr(self, name, bool(value))
 
 
 def _platform(url: str) -> str:
