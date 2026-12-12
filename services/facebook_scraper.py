@@ -20,7 +20,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from utils import tls
 
@@ -309,6 +309,150 @@ def _score_result(result: dict | None) -> int:
     return score
 
 
+# ---------------------------------------------------------------------------
+# MP4 inspection: real resolution, real size, and whether audio is in the file
+# ---------------------------------------------------------------------------
+
+def _iter_boxes(buf: bytes, start: int = 0, end: int | None = None):
+    end = len(buf) if end is None else min(end, len(buf))
+    i = start
+    while i + 8 <= end:
+        size = int.from_bytes(buf[i:i + 4], "big")
+        typ = buf[i + 4:i + 8]
+        header = 8
+        if size == 1:
+            if i + 16 > end:
+                return
+            size = int.from_bytes(buf[i + 8:i + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - i
+        if size < header or i + size > len(buf):
+            return
+        yield typ, i + header, i + size
+        i += size
+
+
+def _inspect_moov(buf: bytes) -> tuple[int, int, bool]:
+    """(width, height, has_audio) from a buffered head of an mp4."""
+    width = height = 0
+    has_audio = False
+    for typ, start, end in _iter_boxes(buf):
+        if typ != b"moov":
+            continue
+        for t2, s2, e2 in _iter_boxes(buf, start, end):
+            if t2 != b"trak":
+                continue
+            track_w = track_h = 0
+            track_audio = False
+            for t3, s3, e3 in _iter_boxes(buf, s2, e2):
+                if t3 == b"tkhd" and e3 - s3 >= 84:
+                    version = buf[s3]
+                    off = s3 + (88 if version == 1 else 76)
+                    if off + 8 <= e3:
+                        track_w = int.from_bytes(buf[off:off + 4], "big") >> 16
+                        track_h = int.from_bytes(buf[off + 4:off + 8], "big") >> 16
+                elif t3 == b"mdia":
+                    for t4, s4, e4 in _iter_boxes(buf, s3, e3):
+                        if t4 == b"hdlr" and e4 - s4 >= 12:
+                            handler = buf[s4 + 8:s4 + 12]
+                            if handler == b"soun":
+                                track_audio = True
+            if track_w and track_h and track_w <= 7680 and track_h <= 7680:
+                width, height = track_w, track_h
+            has_audio = has_audio or track_audio
+    return width, height, has_audio
+
+
+def probe_mp4(url: str, timeout: int = 12) -> dict:
+    """Range-probe a Facebook CDN stream: resolution, audio track, total size.
+
+    Facebook serves some candidates as video-only DASH and others as complete
+    progressive files; the moov header tells us which, without downloading it.
+    """
+    info = {"ok": False, "width": 0, "height": 0, "has_audio": False, "size": 0}
+    if not url or not str(url).startswith("http"):
+        return info
+    headers = {
+        "User-Agent": _FB_HEADERS.get("User-Agent", ""),
+        "Referer": "https://www.facebook.com/",
+        "Accept": "*/*",
+        "Range": "bytes=0-524287",
+    }
+    for attempt in range(2):
+        try:
+            resp = _http_get(url, headers=headers, timeout=timeout)
+            if resp is None:
+                return info
+            status = getattr(resp, "status_code", 0)
+            if status not in (200, 206):
+                return info
+            size = 0
+            m = re.search(r"/(\d+)\s*$", str(resp.headers.get("Content-Range") or ""))
+            if m:
+                size = int(m.group(1))
+            elif str(resp.headers.get("Content-Length") or "").isdigit():
+                size = int(resp.headers.get("Content-Length"))
+            buf = getattr(resp, "content", b"") or b""
+            width, height, has_audio = _inspect_moov(buf)
+            if not height and attempt == 0:
+                # moov may sit at the end of the file: ask for the tail.
+                headers["Range"] = "bytes=-524288"
+                continue
+            info.update({"ok": bool(height), "width": width, "height": height,
+                         "has_audio": has_audio, "size": size})
+            return info
+        except Exception:
+            return info
+    return info
+
+
+def _renditions_from_candidates(candidates: list[tuple[str, str]], duration: int = 0) -> list[dict]:
+    """Measure each CDN candidate so quality is chosen by reality, not a label."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for quality, url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        probed = probe_mp4(url)
+        if not probed["ok"]:
+            continue
+        bitrate = int(probed["size"] * 8 / duration) if probed["size"] and duration else 0
+        out.append({
+            "url": url,
+            "label_hint": quality,
+            "width": probed["width"],
+            "height": probed["height"],
+            "bitrate": bitrate,
+            "size": probed["size"],
+            "has_audio": probed["has_audio"],
+        })
+    out.sort(key=lambda r: (min(r["height"], r["width"]), r["bitrate"]), reverse=True)
+    return out
+
+
+def _qualities_from_renditions(renditions: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[int] = set()
+    for item in renditions or []:
+        short = min(item.get("height") or 0, item.get("width") or 0) or item.get("height") or 0
+        if short < 144 or short in seen:
+            continue
+        seen.add(short)
+        label = "1080p" if short >= 1000 else ("720p" if short >= 700 else f"{short}p")
+        out.append({
+            "label": label,
+            "format_id": "best",
+            "has_audio": bool(item.get("has_audio")),
+            "bitrate": item.get("bitrate") or 0,
+            "play_url": item.get("url") or "",
+        })
+    if out:
+        out.append({"label": "best", "format_id": "best", "has_audio": True})
+    return out
+
+
 def _base_result(url: str, play_url: str, source: str, title: str = "Facebook Video", thumbnail: str = "", hd_url: str = "") -> dict:
     return {
         "title": (title or "Facebook Video").split("\n")[0][:180],
@@ -533,31 +677,160 @@ def _from_html(url: str, *, mobile: bool = False) -> dict | None:
         title, thumb = _extract_title_thumb(text)
         hd = next((u for q, u in candidates if q == "hd"), "")
         sd = next((u for q, u in candidates if q == "sd"), "") or candidates[0][1]
+        duration = 0
+        m = re.search(r'"playable_duration_in_ms"\s*:\s*(\d+)', text) or \
+            re.search(r'"duration_in_ms"\s*:\s*(\d+)', text)
+        if m:
+            duration = int(m.group(1)) // 1000
+        renditions = _renditions_from_candidates(candidates[:4], duration)
+        best = renditions[0] if renditions else None
+        play = (best or {}).get("url") or hd or sd
         result = _base_result(
             url=getattr(r, "url", "") or url,
-            play_url=sd,
+            play_url=play,
             source="mobile_html" if mobile else "html",
             title=title,
             thumbnail=thumb,
-            hd_url=hd,
         )
-        # HTML/OG keys (browser_native_hd_url / playable_url_quality_hd) are
-        # VIDEO-ONLY DASH streams. Never fetch them directly for a video
-        # download — force the yt-dlp page download so audio gets merged.
-        result["direct_has_audio"] = False
-        result["prefer_page_download"] = True
+        # _base_result prefers hd_url as the stream; here the measured best wins.
+        result["hd_url"] = hd or None
+        if renditions:
+            result["renditions"] = renditions
+            result["qualities"] = _qualities_from_renditions(renditions)
+            result["width"] = best.get("width") or 0
+            result["height"] = best.get("height") or 0
+            result["bitrate"] = best.get("bitrate") or 0
+            result["duration_secs"] = duration or result.get("duration_secs") or 0
+        # Facebook mixes two kinds of CDN stream: complete progressive files
+        # (video+audio) and video-only DASH. The probe tells us which one this
+        # is, so a download can go direct when it is safe and fall back to the
+        # yt-dlp page merge only when the stream really has no audio.
+        has_audio = bool((best or {}).get("has_audio"))
+        result["direct_has_audio"] = has_audio
+        result["prefer_page_download"] = not has_audio
         return result
     except Exception as exc:
         logger.info("Facebook HTML provider failed mobile=%s: %s", mobile, exc)
         return None
 
 
+# ---------------------------------------------------------------------------
+# Failure reasons (stable strings; handlers/download.py maps them to Arabic)
+# ---------------------------------------------------------------------------
+
+FB_NOT_FOUND = "fb_not_found"
+FB_REMOVED = "fb_removed"
+FB_PRIVATE = "fb_private"
+FB_LOGIN_REQUIRED = "fb_login_required"
+FB_RATE_LIMITED = "fb_rate_limited"
+FB_CHECKPOINT = "fb_checkpoint"
+FB_REGION = "fb_region_blocked"
+FB_NETWORK = "fb_network"
+FB_NOT_A_POST = "fb_not_a_post"
+
+FB_REASON_TEXT_KEYS = {
+    FB_NOT_FOUND: "fb_not_found",
+    FB_REMOVED: "fb_removed",
+    FB_PRIVATE: "fb_private",
+    FB_LOGIN_REQUIRED: "fb_login_required",
+    FB_RATE_LIMITED: "fb_busy",
+    FB_CHECKPOINT: "fb_busy",
+    FB_REGION: "region_blocked",
+    FB_NETWORK: "fb_busy",
+    FB_NOT_A_POST: "fb_not_a_post",
+}
+
+_RAW_TO_FB = {
+    "rate_limited": FB_RATE_LIMITED,
+    "geo_blocked": FB_REGION,
+    "checkpoint": FB_CHECKPOINT,
+    "login_required_or_private": FB_LOGIN_REQUIRED,
+    "unavailable": FB_REMOVED,
+    "extractor_outdated_or_unavailable": FB_NOT_FOUND,
+    "not_found": FB_NOT_FOUND,
+    "private": FB_PRIVATE,
+    "unknown": FB_NETWORK,
+}
+
+
+def _fb_reason(raw: str, page_text: str = "", url: str = "") -> str:
+    """Turn a raw provider reason plus the page itself into one honest code.
+
+    A definite provider answer wins over the page: Facebook answers a dead id
+    with a login wall, so the wall alone cannot tell "gone" from "private".
+    """
+    if raw in ("rate_limited", "geo_blocked", "unavailable", "checkpoint", "private",
+               "extractor_outdated_or_unavailable", "login_required_or_private"):
+        return _RAW_TO_FB[raw]
+    text = (page_text or "").lower()
+    if any(x in text for x in ("you must log in", "log in to continue", "log into facebook")):
+        return FB_LOGIN_REQUIRED
+    if any(x in text for x in (
+        "content isn't available", "content is not available",
+        "this video isn't available", "this content isn't available right now",
+        "sorry, this content isn't available", "video unavailable",
+    )):
+        return FB_REMOVED
+    if "checkpoint" in text:
+        return FB_CHECKPOINT
+    if not extract_video_id(url or ""):
+        return FB_NOT_A_POST
+    return FB_NETWORK
+
+
+def _from_embed(url: str) -> dict | None:
+    """Facebook's public video plugin - a login-free surface that still works.
+
+    It is documented, needs no session, and returns the same player JSON the
+    watch page does, so it is a real second opinion when the page is walled.
+    """
+    vid = extract_video_id(url)
+    if not vid:
+        return None
+    embed = ("https://www.facebook.com/plugins/video.php?href="
+             + quote(f"https://www.facebook.com/facebook/videos/{vid}/", safe="")
+             + "&show_text=false")
+    try:
+        r = _http_get(embed, timeout=15)
+        text = getattr(r, "text", "") or ""
+        if len(text) < 400:
+            return None
+        candidates = _extract_video_candidates(text)
+        if not candidates:
+            return None
+        duration = 0
+        m = re.search(r'"playable_duration_in_ms"\s*:\s*(\d+)', text)
+        if m:
+            duration = int(m.group(1)) // 1000
+        renditions = _renditions_from_candidates(candidates[:4], duration)
+        if not renditions:
+            return None
+        best = renditions[0]
+        title, thumb = _extract_title_thumb(text)
+        result = _base_result(url=url, play_url=best["url"], source="embed",
+                              title=title, thumbnail=thumb)
+        result["hd_url"] = renditions[1]["url"] if len(renditions) > 1 else None
+        result["renditions"] = renditions
+        result["qualities"] = _qualities_from_renditions(renditions)
+        result["width"] = best["width"]
+        result["height"] = best["height"]
+        result["bitrate"] = best.get("bitrate") or 0
+        result["duration_secs"] = duration
+        result["direct_has_audio"] = bool(best.get("has_audio"))
+        result["prefer_page_download"] = not bool(best.get("has_audio"))
+        return result
+    except Exception as exc:
+        logger.info("Facebook embed provider failed: %s", exc)
+        return None
+
+
 def scrape_facebook(url: str) -> dict | None:
     url = normalize_facebook_url(url)
     providers = [
-        ("yt_dlp", lambda: _from_ytdlp(url)),
         ("html", lambda: _from_html(url, mobile=False)),
         ("mobile_html", lambda: _from_html(url, mobile=True)),
+        ("embed", lambda: _from_embed(url)),
+        ("yt_dlp", lambda: _from_ytdlp(url)),
     ]
     results: list[dict] = []
     login_hint = False
@@ -602,22 +875,36 @@ def scrape_facebook(url: str) -> dict | None:
         logger.info("FacebookEnginePro selected source=%s score=%s", best.get("source"), best.get("provider_score"))
         return best
 
-    if login_hint or reasons:
-        reason = next((r for r in reasons if r != "unknown"), "login_required_or_private")
-        walls = {"login_required_or_private": "Facebook content requires cookies/login or is private.",
-                 "checkpoint": "Facebook is asking the server session for a security checkpoint.",
-                 "geo_blocked": "This Facebook video is not available in the server's region.",
-                 "unavailable": "This Facebook video was removed or is unavailable.",
-                 "rate_limited": "Facebook is rate-limiting requests right now; retry shortly."}
-        return {
-            "platform": "Facebook",
-            "media_type": "video",
-            "url": url,
-            "webpage_url": url,
-            "requires_login": reason in ("login_required_or_private", "checkpoint"),
-            "error_reason": reason,
-            "message": walls.get(reason, "Facebook content requires cookies/login or is unavailable/private."),
-            "source": "facebook_pro",
-            "provider_candidates": [],
-        }
-    return None
+    # Nothing resolved. Ask the page itself why, then report one honest code
+    # instead of a bare None (the old behaviour: generic "try again later").
+    raw = next((r for r in reasons if r != "unknown"), "unknown")
+    code = _RAW_TO_FB.get(raw, FB_NETWORK)
+    # Only ask the page itself when the providers gave us nothing to go on:
+    # one extra request, and it keeps the common paths deterministic.
+    if raw == "unknown" or login_hint:
+        page_text = ""
+        try:
+            page = _http_get(url, timeout=12)
+            page_text = getattr(page, "text", "") or ""
+        except Exception:
+            pass
+        code = _fb_reason(raw, page_text, url)
+    logger.info("Facebook resolve failed url=%s raw=%s code=%s", url, raw, code)
+    return {
+        "platform": "Facebook",
+        "media_type": "unavailable",
+        "title": "Facebook media is not reachable",
+        "uploader": "Facebook",
+        "url": url,
+        "webpage_url": url,
+        "downloadable": False,
+        "requires_login": code in (FB_LOGIN_REQUIRED, FB_CHECKPOINT),
+        # error_reason keeps its existing raw value for existing callers; the
+        # Arabic copy comes from user_message_key.
+        "error_reason": raw,
+        "reason_code": code,
+        "user_message_key": FB_REASON_TEXT_KEYS.get(code, "fb_busy"),
+        "message": "Facebook media is not reachable",
+        "source": "facebook_pro",
+        "provider_candidates": [],
+    }

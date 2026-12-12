@@ -588,7 +588,9 @@ class FacebookEngine(PlatformEngine):
                 fb.setdefault("platform", "Facebook")
                 fb["engine_profile"] = fb.get("engine_profile") or "yt-dlp+html+mobile+cdn-probe"
                 return self._tag(fb)
-            if fb and fb.get("requires_login"):
+            if fb and (fb.get("requires_login") or fb.get("error_reason")):
+                # A classified reason beats a generic "analysis failed".
+                fb.setdefault("platform", "Facebook")
                 return self._tag(fb)
         except Exception as exc:
             error_logger.error("FacebookEnginePro scraper analyze failed: %s", exc)
@@ -613,27 +615,73 @@ class FacebookEngine(PlatformEngine):
 
         loop = asyncio.get_running_loop()
 
-        # Facebook stores video and audio as SEPARATE DASH streams:
-        # browser_native_hd_url / playable_url_quality_hd / og:video are
-        # VIDEO-ONLY. Radical fix: NEVER download a direct Facebook CDN URL in
-        # this engine. Everything goes through yt-dlp on the PAGE URL so it can
-        # merge bestvideo+bestaudio, and the central audio guard
-        # (_prepare_video_for_delivery) verifies the merged file. No silent
-        # video can leave this path — if the merge produces no audio the guard
-        # rejects it and the next page variant is tried.
+        # Facebook serves two kinds of CDN stream: complete progressive files
+        # (video+audio) and video-only DASH. The resolver probes each one, so a
+        # stream that really carries audio is downloaded directly (one request,
+        # no yt-dlp), and anything else still goes through the yt-dlp page merge
+        # where the central audio guard rejects a silent result.
         normalized_url = url
+        direct_candidates: list[tuple[str, str]] = []
         try:
             meta = await loop.run_in_executor(get_executor(), scrape_facebook, url)
             if meta:
                 normalized_url = meta.get("webpage_url") or meta.get("url") or url
+                renditions = [r for r in (meta.get("renditions") or []) if r.get("has_audio")]
+                chosen = None
+                for item in renditions:
+                    label = None
+                    for q in meta.get("qualities") or []:
+                        if q.get("play_url") == item.get("url"):
+                            label = q.get("label")
+                            break
+                    if label and quality_label and label.lower() in str(quality_label).lower():
+                        chosen = item
+                        break
+                if chosen is None and renditions:
+                    chosen = renditions[0]
+                if chosen:
+                    direct_candidates.append((chosen["url"], f"rendition-{chosen.get('height')}p"))
+                for item in renditions[1:4]:
+                    if chosen is None or item["url"] != chosen["url"]:
+                        direct_candidates.append((item["url"], f"rendition-{item.get('height')}p"))
                 download_logger.info(
-                    "FacebookEnginePro page-merge path source=%s score=%s direct_has_audio=%s prefer_page=%s (direct CDN skipped by design)",
-                    meta.get("source"), meta.get("provider_score"),
-                    bool(meta.get("direct_has_audio")), bool(meta.get("prefer_page_download")),
+                    "FacebookEnginePro resolve source=%s renditions=%s direct_audio=%s",
+                    meta.get("source"), len(renditions), bool(meta.get("direct_has_audio")),
                 )
         except Exception as exc:
             error_logger.error(
                 "FacebookEnginePro scrape before download failed (continuing with page merge): %s", exc)
+
+        for candidate, source in direct_candidates:
+            try:
+                path = await loop.run_in_executor(
+                    get_executor(),
+                    downloader._download_direct_sync,
+                    candidate,
+                    {"Referer": "https://www.facebook.com/",
+                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+                    60,
+                    progress_callback,
+                    loop,
+                    f"facebook-{source}",
+                )
+                if path:
+                    path = await downloader.prepare_video_async(path, source=f"facebook-direct:{source}")
+                    if path:
+                        if progress_callback:
+                            try:
+                                await progress_callback({"pct": 100, "downloaded": 1, "total": 1, "speed": 0, "eta": 0})
+                            except Exception:
+                                pass
+                        return downloader._enforce_max_file_size(path)
+                download_logger.info("Facebook direct candidate failed/was silent source=%s", source)
+            except downloader.FileTooLargeError:
+                raise
+            except downloader.DownloadCancelledError:
+                raise
+            except Exception as exc:
+                error_logger.error("FacebookEnginePro direct candidate failed (%s): %s", source, exc)
 
         from services.facebook_scraper import candidate_urls
         for page_url in dict.fromkeys([
