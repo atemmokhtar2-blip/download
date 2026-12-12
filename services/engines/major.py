@@ -76,6 +76,7 @@ class TikTokEngine(PlatformEngine):
         import asyncio
 
         loop = asyncio.get_running_loop()
+        tk = None
         try:
             tk = await loop.run_in_executor(get_executor(), scrape_tiktok, url)
             if tk and (tk.get("play_url") or tk.get("images") or tk.get("album_items") or tk.get("image_url")):
@@ -84,11 +85,30 @@ class TikTokEngine(PlatformEngine):
                 normalized["source"] = tk.get("source") or normalized.get("source")
                 normalized["provider_score"] = tk.get("provider_score")
                 normalized["provider_candidates"] = tk.get("provider_candidates") or []
+                # Real resolutions from the engine (never a fabricated label).
+                if tk.get("qualities"):
+                    normalized["qualities"] = tk["qualities"]
+                for field in ("width", "height", "music_url", "music_title", "handle"):
+                    if tk.get(field):
+                        normalized[field] = tk[field]
                 return self._tag(normalized)
         except Exception as exc:
             error_logger.error("TikTokEnginePro scraper analyze failed: %s", exc)
 
         fallback = await downloader._generic_analyze_url(url)
+        if fallback and (fallback.get("play_url") or fallback.get("album_items")):
+            fallback["engine_profile"] = "yt-dlp-generic-fallback"
+            return self._tag(fallback)
+
+        # Nothing resolved: hand back the classified reason so the bot can say
+        # something true instead of "try again later".
+        if tk and tk.get("error_reason"):
+            normalized = downloader._normalize_tiktok_info(tk, url)
+            normalized["error_reason"] = tk.get("error_reason")
+            normalized["user_message_key"] = tk.get("user_message_key")
+            normalized["downloadable"] = False
+            normalized["qualities"] = []
+            return self._tag(normalized)
         if fallback:
             fallback["engine_profile"] = "yt-dlp-generic-fallback"
         return self._tag(fallback)
@@ -184,8 +204,36 @@ class TikTokEngine(PlatformEngine):
         return None
 
     async def download_audio(self, url: str, progress_callback: Callable | None = None) -> str | None:
-        # Keep audio on yt-dlp/ffmpeg path for reliable mp3 conversion.
+        """Direct sound file first (works when yt-dlp's TikTok path is IP-blocked),
+        then yt-dlp/ffmpeg for the full original audio track."""
         from services import downloader
+        from services.tiktok_scraper import download_tiktok_audio_direct, scrape_tiktok
+        from middlewares.concurrency import get_executor
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        try:
+            meta = await loop.run_in_executor(get_executor(), scrape_tiktok, url)
+            music_url = (meta or {}).get("music_url")
+            if music_url:
+                safe_name = sanitize_filename(f"tiktok_audio_{abs(hash(url)) % 100000}")
+                raw = await loop.run_in_executor(
+                    get_executor(), download_tiktok_audio_direct, music_url,
+                    os.path.join(TEMP_DIR, safe_name),
+                )
+                if raw:
+                    mp3 = await loop.run_in_executor(get_executor(), downloader.extract_audio_mp3, raw)
+                    if mp3:
+                        if progress_callback:
+                            try:
+                                await progress_callback({"pct": 100, "downloaded": 1, "total": 1, "speed": 0, "eta": 0})
+                            except Exception:
+                                pass
+                        return downloader._enforce_max_file_size(mp3)
+        except downloader.FileTooLargeError:
+            raise
+        except Exception as exc:
+            error_logger.error("TikTokEnginePro direct audio failed: %s", exc)
         return await downloader._generic_download_audio(url, progress_callback)
 
 class InstagramEngine(PlatformEngine):

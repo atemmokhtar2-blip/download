@@ -1,6 +1,16 @@
 """
-Hardened TikTok resolver — multiple independent providers, retries, and
-never-crash design so one blocked IP / dead API cannot stop the bot.
+TikTok engine v3 — multi-strategy resolver, real metadata, honest failures.
+
+Design goals (each one maps to a failure found in the v2 engine):
+  * several independent extraction strategies, raced, with a second tier that
+    only runs when the fast tier finds nothing;
+  * a hard resolve deadline that does not block on a hung provider;
+  * no-watermark stream preferred, watermarked stream kept as last resort;
+  * real metadata: author, caption, duration, resolution, size, music, stats;
+  * photo / slideshow posts resolved to images (never to their music track);
+  * a short TTL cache so analyze+download does not resolve twice;
+  * every failure carries a machine-readable reason so the bot can say
+    something true instead of "try again later".
 """
 from __future__ import annotations
 
@@ -10,8 +20,10 @@ import logging
 import os
 import random
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlencode, urlparse
 
@@ -22,6 +34,10 @@ from config.settings import MAX_FILE_SIZE_BYTES
 from utils import tls
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Tunables
+# ---------------------------------------------------------------------------
 
 MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -35,50 +51,70 @@ ANDROID_UA = (
 )
 USER_AGENTS = [MOBILE_UA, DESKTOP_UA, ANDROID_UA]
 
-# Overall hard timeout budget per resolve attempt (seconds)
-PROVIDER_TIMEOUT = 12
+PROVIDER_TIMEOUT = 8          # per provider request
+RESOLVE_DEADLINE = 10         # hard wall-clock budget for the whole resolve
+SECONDARY_TIER_BUDGET = 6     # extra budget for the HTML-mirror tier
+SECOND_TIER_BUDGET = 10       # extra budget for the HTML-mirror tier
 DOWNLOAD_TIMEOUT = 90
-MAX_RETRIES = 2
+MAX_RETRIES = 3
+CACHE_TTL = 900               # seconds a resolved payload stays usable
+CACHE_MAX = 256
+
+# Failure reasons. Stable strings: handlers/download.py maps them to text.
+R_NOT_FOUND = "tiktok_not_found"
+R_REMOVED = "tiktok_removed"
+R_PRIVATE = "tiktok_private"
+R_REGION = "tiktok_region_blocked"
+R_AGE = "tiktok_age_restricted"
+R_IP_BLOCKED = "tiktok_ip_blocked"
+R_EXPIRED_LINK = "tiktok_expired_link"
+R_NOT_A_POST = "tiktok_not_a_post"
+R_RATE_LIMITED = "tiktok_rate_limited"
+R_NETWORK = "tiktok_network"
+R_UNKNOWN = "tiktok_unknown"
+
+# Reasons the bot can tell the user plainly.
+REASON_TEXT_KEYS = {
+    R_NOT_FOUND: "tiktok_not_found",
+    R_REMOVED: "tiktok_removed",
+    R_PRIVATE: "tiktok_private",
+    R_REGION: "region_blocked",
+    R_AGE: "tiktok_age_restricted",
+    R_IP_BLOCKED: "tiktok_busy",
+    R_EXPIRED_LINK: "tiktok_expired_link",
+    R_NOT_A_POST: "tiktok_not_a_post",
+    R_RATE_LIMITED: "tiktok_busy",
+    R_NETWORK: "tiktok_busy",
+    R_UNKNOWN: "tiktok_busy",
+}
 
 
 def _stable_device_id(seed: str) -> str:
-    """Generate a deterministic TikTok-like 19 digit device id per video/url."""
+    """Deterministic TikTok-like 19 digit device id per url."""
     digest = hashlib.sha256(seed.encode("utf-8", "ignore")).hexdigest()
     return str(7000000000000000000 + (int(digest[:15], 16) % 999999999999999999))
 
 
-def _aweme_common_params(seed: str) -> dict[str, str]:
+def _aweme_common_params(seed: str) -> dict:
     device_id = _stable_device_id(seed)
     return {
-        "aid": "1233",
-        "app_name": "musical_ly",
-        "version_code": "340000",
-        "version_name": "34.0.0",
-        "device_platform": "android",
-        "os": "android",
-        "device_type": "Pixel 7",
-        "device_brand": "google",
-        "os_version": "13",
-        "manifest_version_code": "2023400000",
-        "resolution": "1080*2400",
-        "dpi": "420",
-        "carrier_region": "US",
-        "region": "US",
-        "app_language": "en",
-        "language": "en",
-        "timezone_name": "UTC",
-        "device_id": device_id,
+        "aid": "1233", "app_name": "musical_ly", "version_code": "340000",
+        "version_name": "34.0.0", "device_platform": "android", "os": "android",
+        "device_type": "Pixel 7", "device_brand": "google", "os_version": "13",
+        "manifest_version_code": "2023400000", "resolution": "1080*2400",
+        "dpi": "420", "carrier_region": "US", "region": "US", "app_language": "en",
+        "language": "en", "timezone_name": "UTC", "device_id": device_id,
         "iid": str(int(device_id) + 111111111111111111),
         "openudid": hashlib.md5(seed.encode("utf-8", "ignore")).hexdigest()[:16],
         "channel": "googleplay",
     }
 
 
-def _mobile_api_headers() -> dict[str, str]:
+def _mobile_api_headers() -> dict:
     return {
         "User-Agent": ANDROID_UA,
         "Accept": "application/json",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": "gzip, deflate",
         "X-Argus": "",
         "X-Gorgon": "",
         "X-Khronos": str(int(time.time())),
@@ -100,29 +136,22 @@ def _session(ua: str = DESKTOP_UA) -> requests.Session:
         "Sec-Fetch-User": "?1",
         "Priority": "u=0, i",
     })
-    # Don't leak exceptions from bad SSL on some hosts
-    s.verify = True
     return s
 
 
 def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
-    """GET with optional Chrome TLS fingerprint (curl_cffi) then requests fallback."""
+    """GET with Chrome TLS impersonation (curl_cffi), plain requests fallback."""
     timeout = kwargs.pop("timeout", PROVIDER_TIMEOUT)
     session = kwargs.pop("session", None)
     headers = kwargs.pop("headers", None)
-    # Prefer browser-grade TLS impersonation — TikTok blocks plain Python TLS often
+    hdrs = {}
+    if session is not None and getattr(session, "headers", None):
+        hdrs.update(dict(session.headers))
+    if headers:
+        hdrs.update(headers)
+    hdrs.setdefault("User-Agent", DESKTOP_UA)
     try:
-        hdrs = {}
-        if session is not None and getattr(session, "headers", None):
-            hdrs.update(dict(session.headers))
-        if headers:
-            hdrs.update(headers)
-        if not hdrs.get("User-Agent"):
-            hdrs["User-Agent"] = DESKTOP_UA
-        r = tls.get(
-            url, headers=hdrs,
-            timeout=timeout, allow_redirects=True, **kwargs,
-        )
+        r = tls.get(url, headers=hdrs, timeout=timeout, allow_redirects=True, **kwargs)
         if r is not None:
             return r
     except Exception:
@@ -131,30 +160,22 @@ def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
         s = session or _session()
         return s.get(url, timeout=timeout, allow_redirects=True, headers=headers, **kwargs)
     except Exception as e:
-        logger.debug(f"GET fail {url[:60]}: {e}")
+        logger.debug("GET fail %s: %s", url[:70], e)
         return None
 
 
 def _safe_post(url: str, **kwargs) -> Optional[requests.Response]:
-    """POST with Chrome TLS impersonation (curl_cffi) then requests fallback.
-
-    The aweme/mobile endpoints the POSTs target apply the same bot-gating as the
-    GET paths, so they get the identical impersonate="chrome" treatment before
-    falling back to the plain session.
-    """
+    """POST with Chrome TLS impersonation, plain requests fallback."""
     timeout = kwargs.pop("timeout", PROVIDER_TIMEOUT)
     session = kwargs.pop("session", None)
     headers = kwargs.pop("headers", None)
+    hdrs = {}
+    if session is not None and getattr(session, "headers", None):
+        hdrs.update(dict(session.headers))
+    if headers:
+        hdrs.update(headers)
     try:
-        hdrs = {}
-        if session is not None and getattr(session, "headers", None):
-            hdrs.update(dict(session.headers))
-        if headers:
-            hdrs.update(headers)
-        r = tls.post(
-            url, headers=hdrs if hdrs else None,
-            timeout=timeout, allow_redirects=True, **kwargs,
-        )
+        r = tls.post(url, headers=hdrs or None, timeout=timeout, allow_redirects=True, **kwargs)
         if r is not None:
             return r
     except Exception:
@@ -163,169 +184,324 @@ def _safe_post(url: str, **kwargs) -> Optional[requests.Response]:
         s = session or _session()
         return s.post(url, timeout=timeout, allow_redirects=True, headers=headers, **kwargs)
     except Exception as e:
-        logger.debug(f"POST fail {url[:60]}: {e}")
+        logger.debug("POST fail %s: %s", url[:70], e)
         return None
 
 
 # ---------------------------------------------------------------------------
-# URL helpers
+# URL parsing — every shape people actually paste
 # ---------------------------------------------------------------------------
 
-def expand_tiktok_url(url: str) -> str:
-    """Resolve short links (vt/vm/t/) to the canonical /@user/video/ID form."""
-    if not url:
-        return url
-    short = any(x in url for x in (
-        "vt.tiktok.com", "vm.tiktok.com", "tiktok.com/t/", "tiktok.com/share",
-    ))
-    if not short and "/video/" in url:
-        return url.split("?")[0]
-    for ua in USER_AGENTS:
-        r = _safe_get(url, session=_session(ua), timeout=10)
-        if r is None:
-            continue
-        final = r.url or url
-        if "/video/" in final:
-            return final.split("?")[0]
-        # Sometimes the video id is only in the HTML
-        m = re.search(r'https?://(?:www\.)?tiktok\.com/@[^/]+/video/(\d+)', r.text or "")
-        if m:
-            return f"https://www.tiktok.com/@x/video/{m.group(1)}"
-    return url.split("?")[0]
+_SHORT_HOSTS = ("vm.tiktok.com", "vt.tiktok.com", "vt.tiktok.com", "tiktok.com/t/",
+                "m.tiktok.com/v/", "tiktok.com/share/")
+
+_ID_PATTERNS = (
+    r"tiktok\.com/@[^/\s]+/video/(\d+)",
+    r"tiktok\.com/@[^/\s]+/photo/(\d+)",
+    r"m\.tiktok\.com/v/(\d+)\.html",
+    r"tiktok\.com/(?:embed|v)/(?:v2/)?(\d+)",
+    r"tiktok\.com/(?:share/)?video/(\d+)",
+    r"[?&](?:item_id|aweme_id|video_id|itemId)=(\d{15,})",
+    r"/(?:video|photo|v)/(\d{15,})",
+    r"tiktok\.com/.*?(\d{15,})",
+)
+
+
+def is_short_link(url: str) -> bool:
+    low = (url or "").lower()
+    if "vm.tiktok.com" in low or "vt.tiktok.com" in low:
+        return True
+    if "tiktok.com/t/" in low or "tiktok.com/share/" in low:
+        return True
+    if "m.tiktok.com/v/" in low and ".html" in low:
+        return False  # legacy mobile form already carries the id
+    return False
 
 
 def extract_video_id(url: str) -> Optional[str]:
+    """Pull the numeric post id out of any TikTok URL shape (video or photo)."""
     if not url:
         return None
-    for pat in (
-        r"/video/(\d+)",
-        r"[?&]item_id=(\d+)",
-        r"[?&]id=(\d{15,})",
-        r"tiktok\.com/.*?(\d{15,})",
-    ):
+    for pat in _ID_PATTERNS:
         m = re.search(pat, url)
         if m:
             return m.group(1)
     return None
 
 
+def is_photo_post_url(url: str) -> bool:
+    return bool(re.search(r"tiktok\.com/@[^/\s]+/photo/\d+", url or "", re.I))
+
+
+def canonical_post_url(url: str) -> str:
+    """Strip tracking junk and normalise the host/scheme."""
+    if not url:
+        return url
+    clean = url.strip().split("?")[0].split("#")[0]
+    clean = re.sub(r"^http://", "https://", clean, flags=re.I)
+    clean = re.sub(r"^https://(?:m\.|www\.)?tiktok\.com", "https://www.tiktok.com", clean, flags=re.I)
+    clean = re.sub(r"^https://www\.tiktok\.com/v/", "https://www.tiktok.com/@i/video/", clean, flags=re.I)
+    clean = re.sub(r"^https://www\.tiktok\.com/(?:embed|v)/(?:v2/)?(\d+).*",
+                   r"https://www.tiktok.com/@i/video/\1", clean, flags=re.I)
+    return clean
+
+
+def expand_tiktok_url(url: str) -> str:
+    """Resolve short links to a canonical post URL. Returns the input unchanged
+    when it already carries an id or when the link cannot be resolved."""
+    if not url:
+        return url
+    url = url.strip()
+    if extract_video_id(url) and not is_short_link(url):
+        return canonical_post_url(url)
+    for ua in USER_AGENTS[:2]:
+        r = _safe_get(url, session=_session(ua), timeout=9)
+        if r is None:
+            continue
+        final = (r.url or url)
+        vid = extract_video_id(final)
+        if vid:
+            photo = "/photo/" in final
+            return f"https://www.tiktok.com/@i/{'photo' if photo else 'video'}/{vid}"
+        body = r.text or ""
+        m = re.search(r'"itemId":"(\d{15,})"', body) or re.search(
+            r'https?://(?:www\.)?tiktok\.com/@[^/"]+/(video|photo)/(\d+)', body)
+        if m:
+            gid = m.group(2) if m.lastindex and m.lastindex >= 2 else m.group(1)
+            kind = "photo" if (m.lastindex and m.lastindex >= 2 and m.group(1) == "photo") else "video"
+            return f"https://www.tiktok.com/@i/{kind}/{gid}"
+    return url
+
+
+def expand_tiktok_url_detail(url: str) -> tuple[str, Optional[str]]:
+    """Like expand_tiktok_url but also reports why a short link failed.
+
+    Second element is a reason string (R_EXPIRED_LINK / R_NOT_A_POST) when the
+    short link resolved to something that is not a post, else None.
+    """
+    expanded = expand_tiktok_url(url)
+    if extract_video_id(expanded):
+        return expanded, None
+    if is_short_link(url):
+        return expanded, R_EXPIRED_LINK
+    return expanded, None
+
+
+# ---------------------------------------------------------------------------
+# Media inspection helpers
+# ---------------------------------------------------------------------------
+
+def _iter_mp4_boxes(buf: bytes, start: int = 0, end: Optional[int] = None):
+    end = len(buf) if end is None else min(end, len(buf))
+    i = start
+    while i + 8 <= end:
+        size = int.from_bytes(buf[i:i + 4], "big")
+        typ = buf[i + 4:i + 8]
+        header = 8
+        if size == 1:
+            if i + 16 > end:
+                return
+            size = int.from_bytes(buf[i + 8:i + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - i
+        if size < header or i + size > len(buf):
+            return
+        yield typ, i + header, i + size
+        i += size
+
+
+def _mp4_dimensions(buf: bytes) -> tuple[int, int]:
+    """Read width/height from a faststart mp4's moov/trak/tkhd header."""
+    for typ, s, e in _iter_mp4_boxes(buf):
+        if typ != b"moov":
+            continue
+        for t2, s2, e2 in _iter_mp4_boxes(buf, s, e):
+            if t2 != b"trak":
+                continue
+            for t3, s3, e3 in _iter_mp4_boxes(buf, s2, e2):
+                if t3 != b"tkhd" or e3 - s3 < 84:
+                    continue
+                version = buf[s3]
+                off = s3 + (88 if version == 1 else 76)
+                if off + 8 > e3:
+                    continue
+                w = int.from_bytes(buf[off:off + 4], "big") >> 16
+                h = int.from_bytes(buf[off + 4:off + 8], "big") >> 16
+                if 0 < w <= 7680 and 0 < h <= 7680:
+                    return w, h
+    return 0, 0
+
+
+def probe_mp4_dimensions(url: str) -> tuple[int, int]:
+    """Range-fetch the head of a TikTok mp4 and read its real resolution."""
+    if not url or not str(url).startswith("http"):
+        return 0, 0
+    headers = {
+        "User-Agent": MOBILE_UA,
+        "Referer": "https://www.tiktok.com/",
+        "Accept": "*/*",
+        "Range": "bytes=0-262143",
+    }
+    r = _safe_get(url, headers=headers, timeout=8, stream=True)
+    if r is None:
+        return 0, 0
+    try:
+        if getattr(r, "status_code", 0) not in (200, 206):
+            return 0, 0
+        buf = b""
+        for chunk in r.iter_content(65536):
+            buf += chunk
+            if len(buf) >= 262144:
+                break
+        return _mp4_dimensions(buf)
+    except Exception:
+        return 0, 0
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+
+
+def _probe_media_url(url: str) -> tuple[bool, int, str]:
+    """Range probe a candidate CDN URL without downloading it."""
+    if not url or not str(url).startswith("http"):
+        return False, 0, ""
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return False, 0, ""
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Referer": "https://www.tiktok.com/",
+        "Accept": "video/mp4,video/*,*/*",
+        "Range": "bytes=0-1",
+    }
+    r = _safe_get(url, headers=headers, timeout=8, stream=True)
+    if r is None:
+        return False, 0, ""
+    try:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        raw_len = str(r.headers.get("Content-Length") or "0")
+        size = int(raw_len) if raw_len.isdigit() else 0
+        ok = getattr(r, "status_code", 0) in (200, 206) and "text/html" not in ctype \
+            and "application/json" not in ctype
+        return ok, size, ctype
+    except Exception:
+        return False, 0, ""
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+
+
+def _looks_like_music(url: str) -> bool:
+    low = (url or "").lower()
+    return any(x in low for x in ("-ies-music", "/music/", "music.tiktok", "ies-music"))
+
+
+def _looks_watermarked(url: str) -> bool:
+    low = (url or "").lower()
+    return any(x in low for x in ("wmplay", "watermark", "/w/", "playwm"))
+
+
 def _result(
     play_url: str,
     *,
-    title: str = "TikTok Video",
-    uploader: str = "TikTok User",
+    title: str = "",
+    uploader: str = "",
+    handle: str = "",
     thumbnail: str = "",
     duration: int = 0,
+    width: int = 0,
     height: int = 0,
+    size: int = 0,
     source: str = "unknown",
     webpage_url: str = "",
-    music_url: str | None = None,
-    images: list | None = None,
+    music_url: Optional[str] = None,
+    music_title: str = "",
+    music_author: str = "",
+    images: Optional[list] = None,
+    stats: Optional[dict] = None,
+    create_time: int = 0,
+    post_id: str = "",
 ) -> dict:
     img_list = [u for u in (images or []) if u and str(u).startswith("http")]
     media_type = "album" if len(img_list) >= 2 else ("image" if len(img_list) == 1 else "video")
+    if media_type != "video":
+        # A photo post's "video" url is its music track. Never present it as a stream.
+        if _looks_like_music(play_url):
+            music_url = music_url or play_url
+            play_url = ""
     return {
-        "title": title or "TikTok Video",
-        "uploader": uploader or "TikTok User",
+        "title": (title or "").strip() or "TikTok Video",
+        "uploader": (uploader or "").strip() or "TikTok User",
+        "handle": (handle or "").strip().lstrip("@"),
         "duration": int(duration or 0),
         "thumbnail": thumbnail or (img_list[0] if img_list else ""),
-        "play_url": play_url,
+        "play_url": play_url or "",
         "music_url": music_url,
+        "music_title": music_title,
+        "music_author": music_author,
+        "width": int(width or 0),
         "height": int(height or 0),
+        "size": int(size or 0),
         "webpage_url": webpage_url,
         "source": source,
         "platform": "TikTok",
         "media_type": media_type,
         "images": img_list,
+        "stats": stats or {},
+        "create_time": int(create_time or 0),
+        "post_id": post_id,
     }
 
 
-# ---------------------------------------------------------------------------
-# Provider 1: TikWM
-# ---------------------------------------------------------------------------
-
-def provider_tikwm(url: str) -> Optional[dict]:
-    endpoints = [
-        f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1",
-        f"https://tikwm.com/api/?url={quote(url, safe='')}&hd=1",
-        f"https://www.tikwm.com/api/?url={quote(url, safe='')}",
-    ]
-    for api in endpoints:
-        r = _safe_get(api, session=_session(DESKTOP_UA), timeout=PROVIDER_TIMEOUT)
-        if r is None or r.status_code != 200:
-            continue
-        try:
-            data = r.json()
-        except Exception:
-            continue
-        d = data.get("data") if isinstance(data, dict) else None
-        if not isinstance(d, dict):
-            continue
-        play = d.get("hdplay") or d.get("play") or d.get("wmplay")
-        # Photo-mode / slideshow: tikwm returns images[] without a video stream.
-        raw_images = d.get("images") or []
-        images: list[str] = []
-        if isinstance(raw_images, list):
-            for im in raw_images:
-                if isinstance(im, str) and im.startswith("http"):
-                    images.append(im)
-                elif isinstance(im, dict):
-                    u = im.get("url") or im.get("image") or im.get("display_image")
-                    if u and str(u).startswith("http"):
-                        images.append(str(u))
-        if (not play or not str(play).startswith("http")) and not images:
-            continue
-        author = d.get("author") or {}
-        uploader = (
-            author.get("nickname") if isinstance(author, dict) else None
-        ) or (str(d.get("author") or "") if not isinstance(d.get("author"), dict) else "") or "TikTok User"
-        return _result(
-            str(play) if play and str(play).startswith("http") else "",
-            title=d.get("title") or "TikTok Video",
-            uploader=uploader,
-            thumbnail=d.get("cover") or d.get("origin_cover") or (images[0] if images else ""),
-            duration=int(d.get("duration") or 0),
-            height=int(d.get("height") or 0),
-            source="tikwm",
-            webpage_url=url,
-            music_url=d.get("music"),
-            images=images,
-        )
-    return None
+def _score_result(result: dict) -> int:
+    """Rank provider results: playable no-watermark HD > album > metadata only."""
+    if not result:
+        return -1
+    score = 0
+    play = str(result.get("play_url") or "")
+    images = result.get("images") or []
+    if play:
+        score += 1000
+        if not _looks_watermarked(play):
+            score += 250
+        if any(x in play.lower() for x in ("tiktokcdn", "byteoversea", "bytecdn", "muscdn", "akamaized")):
+            score += 150
+        ok, size, ctype = _probe_media_url(play)
+        if ok:
+            score += 700
+            if size:
+                score += min(size // (1024 * 1024), 80)
+            if "video" in ctype or "octet-stream" in ctype:
+                score += 75
+        else:
+            score -= 450
+    if len(images) >= 2:
+        score += 900 + min(len(images), 10) * 20
+    elif len(images) == 1:
+        score += 450
+    score += min(int(result.get("height") or 0), 2160) // 3
+    score += {"tikwm": 220, "aweme": 200, "page_json": 160, "yt-dlp": 140}.get(
+        str(result.get("source") or ""), 70)
+    if result.get("title") and result.get("title") != "TikTok Video":
+        score += 25
+    if result.get("thumbnail"):
+        score += 20
+    return score
 
 
 # ---------------------------------------------------------------------------
-# Provider 2: TikDownloader / similar JSON APIs
+# Shared JSON walkers
 # ---------------------------------------------------------------------------
-
-def provider_tikdown(url: str) -> Optional[dict]:
-    """tikdownloader.one style endpoints."""
-    apis = [
-        ("https://api.tikdownloader.net/api/download", {"url": url}),
-        ("https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/feed/", None),
-    ]
-    # Generic public mirrors
-    for endpoint, params in [
-        (f"https://www.tiktokdownloaderapi.com/api/download?url={quote(url)}", None),
-        (f"https://api.tikmate.app/api/lookup?url={quote(url)}", None),
-    ]:
-        r = _safe_get(endpoint, session=_session(DESKTOP_UA), timeout=PROVIDER_TIMEOUT)
-        if r is None or r.status_code != 200:
-            continue
-        try:
-            data = r.json()
-        except Exception:
-            continue
-        play = _deep_find_url(data, keys=("nwm_video_url", "video_url", "play", "hdplay", "download", "url"))
-        if play:
-            return _result(play, source="tikdown", webpage_url=url, title=_deep_find_str(data, ("title", "desc")) or "TikTok Video")
-    return None
-
 
 def _deep_find_url(obj: Any, keys: tuple) -> Optional[str]:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in keys and isinstance(v, str) and v.startswith("http") and any(x in v for x in (".mp4", "video", "tiktok", "byte", "akamaized", "muscdn")):
+            if k in keys and isinstance(v, str) and v.startswith("http"):
                 return v
             found = _deep_find_url(v, keys)
             if found:
@@ -354,290 +530,8 @@ def _deep_find_str(obj: Any, keys: tuple) -> Optional[str]:
     return None
 
 
-def _probe_media_url(url: str) -> tuple[bool, int, str]:
-    """HEAD/range probe for a candidate TikTok CDN URL without downloading it."""
-    if not url or not str(url).startswith("http"):
-        return False, 0, ""
-    headers = {
-        "User-Agent": DESKTOP_UA,
-        "Referer": "https://www.tiktok.com/",
-        "Accept": "video/mp4,video/*,*/*",
-        "Range": "bytes=0-1",
-    }
-    try:
-        parsed = urlparse(url)
-        if not parsed.scheme or not parsed.netloc:
-            return False, 0, ""
-        r = _safe_get(url, headers=headers, timeout=8, stream=True)
-        if r is None:
-            return False, 0, ""
-        ctype = (r.headers.get("Content-Type") or "").lower()
-        clen = r.headers.get("Content-Length") or "0"
-        try:
-            size = int(clen) if str(clen).isdigit() else 0
-        except Exception:
-            size = 0
-        ok = r.status_code in (200, 206) and "text/html" not in ctype and "application/json" not in ctype
-        try:
-            r.close()
-        except Exception:
-            pass
-        return ok, size, ctype
-    except Exception:
-        return False, 0, ""
-
-
-def _score_result(result: dict) -> int:
-    """Rank TikTok provider results by real usefulness: direct playable HD > image album > metadata."""
-    if not result:
-        return -1
-    score = 0
-    source = str(result.get("source") or "")
-    play = result.get("play_url") or ""
-    images = result.get("images") or []
-    if play:
-        score += 1000
-        lowered = str(play).lower()
-        if "watermark" not in lowered and "wmplay" not in lowered:
-            score += 250
-        if any(x in lowered for x in ("tiktokcdn", "byteoversea", "bytecdn", "muscdn", "akamaized")):
-            score += 150
-        ok, size, ctype = _probe_media_url(str(play))
-        if ok:
-            score += 700
-            if size:
-                score += min(size // (1024 * 1024), 80)
-            if "video" in ctype or "octet-stream" in ctype:
-                score += 75
-        else:
-            score -= 450
-    if len(images) >= 2:
-        score += 900 + min(len(images), 10) * 20
-    elif len(images) == 1:
-        score += 450
-    height = int(result.get("height") or 0)
-    score += min(height, 2160) // 3
-    if source == "tikwm":
-        score += 220
-    elif source == "aweme":
-        score += 180
-    elif source == "page_json":
-        score += 140
-    elif source == "yt-dlp":
-        score += 100
-    elif source in {"ssstik", "snaptik", "musicaldown"}:
-        score += 70
-    if result.get("title") and result.get("title") != "TikTok Video":
-        score += 25
-    if result.get("thumbnail"):
-        score += 20
-    return score
-
-
-# ---------------------------------------------------------------------------
-# Provider 3: MusicalDown / SSSTik style HTML form scrape
-# ---------------------------------------------------------------------------
-
-def provider_musicaldown(url: str) -> Optional[dict]:
-    """Submit URL to musicaldown.com and parse download links."""
-    try:
-        s = _session(DESKTOP_UA)
-        home = _safe_get("https://musicaldown.com/", session=s, timeout=10)
-        if home is None:
-            return None
-        # token from page
-        token = None
-        m = re.search(r'name="token"\s+value="([^"]+)"', home.text or "")
-        if m:
-            token = m.group(1)
-        data = {"url": url, "submit": "Download"}
-        if token:
-            data["token"] = token
-        r = _safe_post(
-            "https://musicaldown.com/download",
-            session=s,
-            data=data,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": "https://musicaldown.com/"},
-            timeout=PROVIDER_TIMEOUT,
-        )
-        if r is None or r.status_code != 200:
-            return None
-        html = r.text or ""
-        # Prefer no-watermark links
-        links = re.findall(r'href="(https?://[^"]+)"[^>]*>\s*(?:Download|MP4|Without|HD|Server)', html, re.I)
-        if not links:
-            links = re.findall(r'href="(https?://[^"]+\.mp4[^"]*)"', html, re.I)
-        for link in links:
-            if "musicaldown" in link and "token" in link:
-                continue
-            if any(x in link for x in (".mp4", "video", "cdn", "byte", "tiktok")):
-                return _result(link, source="musicaldown", webpage_url=url)
-    except Exception as e:
-        logger.debug(f"musicaldown: {e}")
-    return None
-
-
-def provider_ssstik(url: str) -> Optional[dict]:
-    """ssstik.io form flow."""
-    try:
-        s = _session(DESKTOP_UA)
-        home = _safe_get("https://ssstik.io/en", session=s, timeout=10)
-        if home is None:
-            return None
-        # tt value
-        tt = None
-        m = re.search(r's_tt\s*=\s*[\'"]([^\'"]+)', home.text or "")
-        if m:
-            tt = m.group(1)
-        data = {"id": url, "locale": "en", "tt": tt or "0"}
-        r = _safe_post(
-            "https://ssstik.io/abc?url=dl",
-            session=s,
-            data=data,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "HX-Request": "true",
-                "HX-Target": "target",
-                "HX-Current-URL": "https://ssstik.io/en",
-                "Referer": "https://ssstik.io/en",
-            },
-            timeout=PROVIDER_TIMEOUT,
-        )
-        if r is None or r.status_code != 200:
-            return None
-        html = r.text or ""
-        links = re.findall(r'href="(https?://[^"]+)"', html)
-        for link in links:
-            if "ssstik" in link and "/dl/" not in link and ".mp4" not in link:
-                continue
-            if any(x in link for x in (".mp4", "/dl/", "cdn", "video", "byte")):
-                return _result(link, source="ssstik", webpage_url=url)
-    except Exception as e:
-        logger.debug(f"ssstik: {e}")
-    return None
-
-
-def provider_snaptik(url: str) -> Optional[dict]:
-    """snaptik.app / snaptik.pro style."""
-    for base in ("https://snaptik.app", "https://snaptik.pro"):
-        try:
-            s = _session(DESKTOP_UA)
-            home = _safe_get(f"{base}/en2", session=s, timeout=8)
-            if home is None:
-                home = _safe_get(f"{base}/", session=s, timeout=8)
-            token = None
-            if home:
-                m = re.search(r'name="token"\s+value="([^"]+)"', home.text or "")
-                if m:
-                    token = m.group(1)
-            data = {"url": url}
-            if token:
-                data["token"] = token
-            r = _safe_post(
-                f"{base}/abc2.php",
-                session=s,
-                data=data,
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Referer": f"{base}/",
-                },
-                timeout=PROVIDER_TIMEOUT,
-            )
-            if r is None:
-                # alternate endpoint
-                r = _safe_post(
-                    f"{base}/action.php",
-                    session=s,
-                    data=data,
-                    headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": f"{base}/"},
-                    timeout=PROVIDER_TIMEOUT,
-                )
-            if r is None or r.status_code != 200:
-                continue
-            html = r.text or ""
-            links = re.findall(r'href="(https?://[^"]+)"', html)
-            for link in links:
-                if any(x in link for x in (".mp4", "cdn", "video", "byte", "tiktokcdn", "snaptikcdn")):
-                    if "snaptik" in link and "token" in link:
-                        continue
-                    return _result(link, source="snaptik", webpage_url=url)
-        except Exception as e:
-            logger.debug(f"snaptik {base}: {e}")
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Provider 4: Direct page JSON (SIGI / UNIVERSAL_DATA)
-# ---------------------------------------------------------------------------
-
-def provider_page_json(url: str) -> Optional[dict]:
-    for ua in USER_AGENTS:
-        r = _safe_get(url, session=_session(ua), timeout=PROVIDER_TIMEOUT)
-        if r is None or r.status_code != 200:
-            continue
-        html = r.text or ""
-        final = (r.url or url).split("?")[0]
-
-        items: list = []
-        for pat in (
-            r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
-            r'<script[^>]+id="SIGI_STATE"[^>]*>(.*?)</script>',
-            r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
-        ):
-            for m in re.finditer(pat, html, re.DOTALL | re.I):
-                try:
-                    blob = json.loads(m.group(1).strip())
-                    _walk_for_item(blob, items)
-                except Exception:
-                    continue
-        if items:
-            meta = _from_item(items[0])
-            if meta.get("play_url"):
-                meta["source"] = "page_json"
-                meta["webpage_url"] = final
-                return meta
-
-        # og: tags only (metadata, no play url)
-        title = "TikTok Video"
-        m = re.search(r'property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html, re.I)
-        if m:
-            title = m.group(1)
-        thumb = ""
-        m = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html, re.I)
-        if m:
-            thumb = m.group(1)
-        # Even without play_url, return metadata so analyze still works
-        if title != "TikTok Video" or thumb:
-            return {
-                "title": title,
-                "uploader": "TikTok User",
-                "duration": 0,
-                "thumbnail": thumb,
-                "play_url": None,
-                "height": 0,
-                "webpage_url": final,
-                "source": "page_meta",
-                "platform": "TikTok",
-                "media_type": "video",
-            }
-    return None
-
-
-def _walk_for_item(obj: Any, found: list) -> None:
-    if isinstance(obj, dict):
-        if "video" in obj and isinstance(obj.get("video"), dict):
-            v = obj["video"]
-            if any(k in v for k in ("playAddr", "downloadAddr", "play_addr", "download_addr")):
-                found.append(obj)
-        for v in obj.values():
-            _walk_for_item(v, found)
-    elif isinstance(obj, list):
-        for v in obj:
-            _walk_for_item(v, found)
-
-
-def _addr_urls(addr: Any) -> list[str]:
-    urls: list[str] = []
+def _addr_urls(addr: Any) -> list:
+    urls: list = []
     if not addr:
         return urls
     if isinstance(addr, str) and addr.startswith("http"):
@@ -659,7 +553,7 @@ def _addr_url(addr: Any) -> Optional[str]:
     return urls[0] if urls else None
 
 
-def _rank_play_urls(urls: list[str]) -> list[str]:
+def _rank_play_urls(urls: list) -> list:
     def score(u: str) -> int:
         lu = u.lower()
         s = 0
@@ -671,39 +565,52 @@ def _rank_play_urls(urls: list[str]) -> list[str]:
             s += 80
         if ".mp4" in lu:
             s += 40
-        if "ratio=720p" in lu or "720" in lu:
-            s += 20
         if "ratio=1080p" in lu or "1080" in lu:
             s += 35
+        elif "ratio=720p" in lu or "720" in lu:
+            s += 20
         return s
-    unique = []
+
+    unique: list = []
     for u in urls:
-        if u and u.startswith("http") and u not in unique:
+        if u and str(u).startswith("http") and u not in unique:
             unique.append(u)
     return sorted(unique, key=score, reverse=True)
 
 
+def _walk_for_item(obj: Any, found: list) -> None:
+    if isinstance(obj, dict):
+        if "video" in obj and isinstance(obj.get("video"), dict):
+            v = obj["video"]
+            if any(k in v for k in ("playAddr", "downloadAddr", "play_addr", "download_addr")):
+                found.append(obj)
+        for v in obj.values():
+            _walk_for_item(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_for_item(v, found)
+
+
 def _from_item(item: dict) -> dict:
+    """Normalise a TikTok aweme item (page JSON or mobile API) into our result."""
     video = item.get("video") or {}
-    play_urls: list[str] = []
-    for key in (
-        "downloadAddr", "download_addr", "playAddr", "play_addr",
-        "bit_rate", "bitrate", "dynamic_cover", "ai_dynamic_cover",
-    ):
+    play_urls: list = []
+    for key in ("downloadAddr", "download_addr", "playAddr", "play_addr", "bit_rate", "bitrate"):
         val = video.get(key)
         if isinstance(val, list):
             for entry in val:
                 if isinstance(entry, dict):
-                    play_urls.extend(_addr_urls(entry.get("play_addr") or entry.get("playAddr") or entry.get("download_addr") or entry.get("downloadAddr")))
+                    play_urls.extend(_addr_urls(
+                        entry.get("play_addr") or entry.get("playAddr")
+                        or entry.get("download_addr") or entry.get("downloadAddr")))
         else:
             play_urls.extend(_addr_urls(val))
     play_urls = _rank_play_urls(play_urls)
-    play = play_urls[0] if play_urls else None
+
     author = item.get("author") or {}
-    author_name = (
-        author.get("nickname") or author.get("uniqueId") or item.get("authorName") or "TikTok User"
-    )
-    title = item.get("desc") or item.get("description") or item.get("title") or "TikTok Video"
+    author_name = author.get("nickname") or item.get("authorName") or ""
+    handle = author.get("uniqueId") or author.get("unique_id") or ""
+    title = item.get("desc") or item.get("description") or item.get("title") or ""
     duration = video.get("duration") or item.get("duration") or 0
     try:
         duration = int(duration)
@@ -711,13 +618,11 @@ def _from_item(item: dict) -> dict:
             duration = duration // 1000
     except Exception:
         duration = 0
-    cover = (
-        _addr_url(video.get("cover"))
-        or _addr_url(video.get("originCover"))
-        or ""
-    )
-    # Photo-mode / slideshow: imagePost.images[].imageURL.urlList
-    images: list[str] = []
+
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
+
+    images: list = []
     image_post = item.get("imagePost") or item.get("image_post") or {}
     for im in (image_post.get("images") or []):
         if not isinstance(im, dict):
@@ -731,6 +636,7 @@ def _from_item(item: dict) -> dict:
                 if u and str(u).startswith("http"):
                     images.append(str(u))
                     break
+
     music_url = None
     music = item.get("music") or {}
     if isinstance(music, dict):
@@ -742,24 +648,280 @@ def _from_item(item: dict) -> dict:
         if not music_url:
             music_url = _addr_url(music)
 
+    stats = {}
+    for src_key, dst in (("stats", None), ("statsV2", None), ("statistics", None)):
+        blob = item.get(src_key)
+        if isinstance(blob, dict):
+            stats = {
+                "plays": int(blob.get("playCount") or blob.get("play_count") or 0),
+                "likes": int(blob.get("diggCount") or blob.get("digg_count") or 0),
+                "comments": int(blob.get("commentCount") or blob.get("comment_count") or 0),
+                "shares": int(blob.get("shareCount") or blob.get("share_count") or 0),
+            }
+            break
+
     result = _result(
-        play or "",
+        play_urls[0] if play_urls else "",
         title=title,
         uploader=author_name,
-        thumbnail=cover if isinstance(cover, str) else "",
+        handle=handle,
+        thumbnail=_addr_url(video.get("cover")) or _addr_url(video.get("originCover")) or "",
         duration=duration,
-        height=int(video.get("height") or 0),
+        width=width,
+        height=height,
         source="page_json",
         music_url=music_url,
+        music_title=str((music or {}).get("title") or "") if isinstance(music, dict) else "",
+        music_author=str((music or {}).get("authorName") or "") if isinstance(music, dict) else "",
         images=images,
+        stats=stats,
+        create_time=int(item.get("createTime") or item.get("create_time") or 0),
+        post_id=str(item.get("id") or item.get("aweme_id") or ""),
     )
     result["alternate_play_urls"] = play_urls[1:10]
-    result["music_url"] = music_url
     return result
 
 
 # ---------------------------------------------------------------------------
-# Provider 5: TikTok mobile API (aweme detail) — best-effort
+# Provider 1: tikwm (fast, reliable, gives HD + SD + watermarked + photo images)
+# ---------------------------------------------------------------------------
+
+def provider_tikwm(url: str) -> Optional[dict]:
+    endpoints = [
+        f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1",
+        f"https://tikwm.com/api/?url={quote(url, safe='')}&hd=1",
+        f"https://www.tikwm.com/api/?url={quote(url, safe='')}",
+    ]
+    for api in endpoints:
+        r = _safe_get(api, session=_session(DESKTOP_UA), timeout=PROVIDER_TIMEOUT)
+        if r is None or getattr(r, "status_code", 0) != 200:
+            continue
+        try:
+            data = r.json()
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        d = data.get("data")
+        if not isinstance(d, dict):
+            if data.get("msg"):
+                _note_failure(url, str(data.get("msg")))
+            continue
+        raw_images = d.get("images") or []
+        images: list = []
+        if isinstance(raw_images, list):
+            for im in raw_images:
+                if isinstance(im, str) and im.startswith("http"):
+                    images.append(im)
+                elif isinstance(im, dict):
+                    u = im.get("url") or im.get("image") or im.get("display_image")
+                    if u and str(u).startswith("http"):
+                        images.append(str(u))
+        hd = d.get("hdplay") or ""
+        sd = d.get("play") or ""
+        wm = d.get("wmplay") or ""
+        # Photo posts: tikwm reports the music track in `play`. Keep it as audio.
+        music = d.get("music") or ""
+        if images:
+            hd = "" if _looks_like_music(hd) else hd
+            sd = "" if _looks_like_music(sd) else sd
+            wm = "" if _looks_like_music(wm) else wm
+        play = hd if hd.startswith("http") else (sd if sd.startswith("http") else "")
+        if not play and not images and wm.startswith("http"):
+            play = wm
+        if not play and not images:
+            continue
+        author = d.get("author") or {}
+        music_info = d.get("music_info") or {}
+        height = int(d.get("height") or 0)
+        width = int(d.get("width") or 0)
+        size = int(d.get("hd_size") or 0) or int(d.get("size") or 0)
+        if not height:
+            if hd:
+                height = 1280 if not width else 0
+        result = _result(
+            play,
+            title=d.get("title") or "",
+            uploader=(author.get("nickname") if isinstance(author, dict) else "") or "",
+            handle=(author.get("unique_id") if isinstance(author, dict) else "") or "",
+            thumbnail=d.get("origin_cover") or d.get("cover") or (images[0] if images else ""),
+            duration=int(d.get("duration") or 0),
+            width=width,
+            height=height,
+            size=size,
+            source="tikwm",
+            webpage_url=url,
+            music_url=music if isinstance(music, str) and music.startswith("http") else None,
+            music_title=str((music_info or {}).get("title") or "") if isinstance(music_info, dict) else "",
+            music_author=str((music_info or {}).get("author") or "") if isinstance(music_info, dict) else "",
+            images=images,
+            stats={
+                "plays": int(d.get("play_count") or 0),
+                "likes": int(d.get("digg_count") or 0),
+                "comments": int(d.get("comment_count") or 0),
+                "shares": int(d.get("share_count") or 0),
+            },
+            create_time=int(d.get("create_time") or 0),
+            post_id=str(d.get("id") or ""),
+        )
+        alternates = [u for u in (hd, sd, wm) if u.startswith("http") and u != result["play_url"]]
+        result["alternate_play_urls"] = _rank_play_urls(alternates)
+        return result
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider 2: the public post page itself (works from datacenter IPs)
+# ---------------------------------------------------------------------------
+
+def provider_page_json(url: str) -> Optional[dict]:
+    post_id = extract_video_id(url)
+    for ua in USER_AGENTS[:2]:
+        r = _safe_get(url, session=_session(ua), timeout=PROVIDER_TIMEOUT)
+        if r is None or getattr(r, "status_code", 0) != 200:
+            continue
+        html = r.text or ""
+        items: list = []
+        for pat in (
+            r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+            r'<script[^>]+id="SIGI_STATE"[^>]*>(.*?)</script>',
+            r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+        ):
+            for m in re.finditer(pat, html, re.DOTALL | re.I):
+                try:
+                    blob = json.loads(m.group(1).strip())
+                except Exception:
+                    continue
+                _walk_for_item(blob, items)
+        if items:
+            # Prefer the item that matches the requested id.
+            items.sort(key=lambda it: str(it.get("id") or "") != str(post_id or ""))
+            meta = _from_item(items[0])
+            if meta.get("play_url") or meta.get("images"):
+                meta["source"] = "page_json"
+                meta["webpage_url"] = canonical_post_url(r.url or url)
+                return meta
+        title = ""
+        m = re.search(r'property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html, re.I)
+        if m:
+            title = m.group(1)
+        thumb = ""
+        m = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html, re.I)
+        if m:
+            thumb = m.group(1)
+        if title or thumb:
+            return {
+                "title": title or "TikTok Video",
+                "uploader": "TikTok User",
+                "handle": "",
+                "duration": 0,
+                "thumbnail": thumb,
+                "play_url": "",
+                "width": 0,
+                "height": 0,
+                "webpage_url": canonical_post_url(r.url or url),
+                "source": "page_meta",
+                "platform": "TikTok",
+                "media_type": "video",
+                "images": [],
+            }
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider 3: yt-dlp (best metadata and real formats when the IP is not blocked)
+# ---------------------------------------------------------------------------
+
+def _result_from_ytdlp_info(info: dict, url: str) -> Optional[dict]:
+    if not info:
+        return None
+    formats = info.get("formats") or []
+    ranked = []
+    for f in formats:
+        fu = f.get("url") or ""
+        if not fu.startswith("http") or f.get("vcodec") in (None, "none"):
+            continue
+        h = int(f.get("height") or 0)
+        score = h
+        note = ((f.get("format_note") or "") + (f.get("format_id") or "")).lower()
+        if "watermark" in note:
+            score -= 5000
+        ranked.append((score, fu, h, int(f.get("width") or 0)))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    play = ranked[0][1] if ranked else info.get("url")
+    height = ranked[0][2] if ranked else 0
+    width = ranked[0][3] if ranked else 0
+    images = []
+    for e in (info.get("entries") or []):
+        if e and e.get("url"):
+            images.append(e["url"])
+    if not play and not images:
+        return None
+    result = _result(
+        play or "",
+        title=info.get("title") or "",
+        uploader=info.get("uploader") or info.get("creator") or "",
+        handle=info.get("uploader_id") or "",
+        thumbnail=info.get("thumbnail") or "",
+        duration=int(info.get("duration") or 0),
+        width=width,
+        height=height,
+        source="yt-dlp",
+        webpage_url=info.get("webpage_url") or url,
+        music_url=None,
+        images=images,
+        stats={
+            "likes": int(info.get("like_count") or 0),
+            "comments": int(info.get("comment_count") or 0),
+            "plays": int(info.get("view_count") or 0),
+        },
+        create_time=int(info.get("timestamp") or 0),
+        post_id=str(info.get("id") or ""),
+    )
+    result["alternate_play_urls"] = [u for _s, u, _h, _w in ranked[:10] if u != result["play_url"]]
+    return result
+
+
+def provider_ytdlp(url: str) -> Optional[dict]:
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+    api_profiles = [
+        ["api16-normal-c-useast1a.tiktokv.com", "api22-normal-c-useast1a.tiktokv.com"],
+        ["api19-normal-c-useast1a.tiktokv.com", "api16-va.tiktokv.com"],
+        ["api16-normal-c-useast2a.tiktokv.com", "api.tiktokv.com"],
+    ]
+    base_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": PROVIDER_TIMEOUT,
+        "http_headers": {
+            "User-Agent": DESKTOP_UA,
+            "Referer": "https://www.tiktok.com/",
+            "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+        },
+    }
+    for host_list in api_profiles:
+        opts = dict(base_opts)
+        opts["extractor_args"] = {"tiktok": {"api_hostname": host_list}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            result = _result_from_ytdlp_info(info, url)
+            if result:
+                return result
+        except Exception as e:
+            logger.debug("provider_ytdlp: %s", e)
+            _note_failure(url, str(e))
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider 4: mobile aweme API (raw, unsigned — often blocked, kept as a ladder rung)
 # ---------------------------------------------------------------------------
 
 def provider_aweme(url: str) -> Optional[dict]:
@@ -769,14 +931,11 @@ def provider_aweme(url: str) -> Optional[dict]:
     hosts = [
         "api16-normal-c-useast1a.tiktokv.com",
         "api22-normal-c-useast1a.tiktokv.com",
-        "api19-normal-c-useast1a.tiktokv.com",
         "api16-va.tiktokv.com",
-        "api.tiktokv.com",
     ]
     endpoints = [
         ("/aweme/v1/feed/", {"aweme_id": vid}),
         ("/aweme/v1/multi/aweme/detail/", {"aweme_ids": f"[{vid}]"}),
-        ("/aweme/v1/aweme/detail/", {"aweme_id": vid}),
     ]
     base_params = _aweme_common_params(url)
     headers = _mobile_api_headers()
@@ -786,7 +945,7 @@ def provider_aweme(url: str) -> Optional[dict]:
             params.update(specific)
             api = f"https://{host}{path}?{urlencode(params)}"
             r = _safe_get(api, session=_session(ANDROID_UA), headers=headers, timeout=PROVIDER_TIMEOUT)
-            if r is None or r.status_code != 200:
+            if r is None or getattr(r, "status_code", 0) != 200:
                 continue
             try:
                 data = r.json()
@@ -808,152 +967,319 @@ def provider_aweme(url: str) -> Optional[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Orchestrator — run providers in parallel, first success wins
+# Provider 5: oEmbed (metadata only — used for captions and as a liveness check)
 # ---------------------------------------------------------------------------
 
-
 def provider_oembed(url: str) -> Optional[dict]:
-    """Official-ish lightweight endpoint: metadata fallback and canonical expansion."""
     api = f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"
     r = _safe_get(api, session=_session(DESKTOP_UA), timeout=PROVIDER_TIMEOUT)
-    if r is None or r.status_code != 200:
+    if r is None or getattr(r, "status_code", 0) != 200:
         return None
     try:
         data = r.json()
     except Exception:
         return None
-    title = data.get("title") or "TikTok Video"
-    author = data.get("author_name") or "TikTok User"
-    thumb = data.get("thumbnail_url") or ""
     return {
-        "title": title,
-        "uploader": author,
+        "title": data.get("title") or "",
+        "uploader": data.get("author_name") or "",
+        "handle": (data.get("author_url") or "").rstrip("/").split("@")[-1],
         "duration": 0,
-        "thumbnail": thumb,
-        "play_url": None,
+        "thumbnail": data.get("thumbnail_url") or "",
+        "play_url": "",
+        "width": 0,
         "height": 0,
         "webpage_url": url,
         "source": "oembed",
         "platform": "TikTok",
         "media_type": "video",
+        "images": [],
     }
 
 
-def _result_from_ytdlp_info(info: dict, url: str) -> Optional[dict]:
-    """Normalize a yt-dlp TikTok extract_info dict into a provider result."""
-    if not info:
-        return None
-    # Prefer direct format URL (no watermark when available)
-    play = None
-    height = 0
-    formats = info.get("formats") or []
-    # Prefer http mp4 without watermark markers
-    ranked = []
-    for f in formats:
-        fu = f.get("url") or ""
-        if not fu.startswith("http"):
-            continue
-        if f.get("vcodec") in (None, "none"):
-            continue
-        h = int(f.get("height") or 0)
-        score = h
-        # Prefer non-watermark if labeled
-        fmt_note = (f.get("format_note") or "") + (f.get("format_id") or "")
-        if "watermark" in fmt_note.lower():
-            score -= 5000
-        ranked.append((score, fu, h))
-    ranked_urls: list[str] = []
-    if ranked:
-        ranked.sort(key=lambda x: x[0], reverse=True)
-        play, height = ranked[0][1], ranked[0][2]
-        ranked_urls = [u for _s, u, _h in ranked[:10]]
-    if not play:
-        play = info.get("url")
-    if not play:
-        return None
-    images = []
-    # photo mode
-    if info.get("entries"):
-        for e in info["entries"] or []:
-            if e and e.get("url"):
-                images.append(e["url"])
-    result = _result(
-        play,
-        title=info.get("title") or "TikTok Video",
-        uploader=info.get("uploader") or info.get("creator") or "TikTok User",
-        thumbnail=info.get("thumbnail") or "",
-        duration=int(info.get("duration") or 0),
-        height=height,
-        source="yt-dlp",
-        webpage_url=info.get("webpage_url") or url,
-        images=images or None,
-    )
-    result["alternate_play_urls"] = [u for u in ranked_urls if u != play]
-    return result
+# ---------------------------------------------------------------------------
+# Second tier: HTML mirrors (only consulted when the fast tier finds nothing)
+# ---------------------------------------------------------------------------
 
-
-def provider_ytdlp(url: str) -> Optional[dict]:
-    """
-    Use yt-dlp extract_info only (no download) as a peer provider.
-    Rotates TikTok API hostnames so a blocked/expired CDN API node cannot kill it.
-    """
+def provider_musicaldown(url: str) -> Optional[dict]:
     try:
-        import yt_dlp
-    except ImportError:
-        return None
-    api_profiles = [
-        ["api16-normal-c-useast1a.tiktokv.com", "api22-normal-c-useast1a.tiktokv.com", "api16-va.tiktokv.com"],
-        ["api19-normal-c-useast1a.tiktokv.com", "api22-normal-c-useast1a.tiktokv.com", "api.tiktokv.com"],
-        ["api-va.tiktokv.com", "api16-normal-c-useast1a.tiktokv.com", "api22-normal-c-useast1a.tiktokv.com"],
-        ["api16-normal-c-useast2a.tiktokv.com", "api19-normal-c-useast1a.tiktokv.com", "api16-va.tiktokv.com"],
-    ]
-    base_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extract_flat": False,
-        "noplaylist": True,
-        "socket_timeout": PROVIDER_TIMEOUT,
-        "http_headers": {
-            "User-Agent": DESKTOP_UA,
-            "Referer": "https://www.tiktok.com/",
-            "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
-        },
-    }
-    last_err: Optional[Exception] = None
-    for host_list in api_profiles:
-        opts = dict(base_opts)
-        opts["extractor_args"] = {"tiktok": {"api_hostname": host_list}}
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            result = _result_from_ytdlp_info(info, url)
-            if result:
-                result["api_hosts_tried"] = host_list
-                return result
-        except Exception as e:
-            last_err = e
-            continue
-    logger.debug(f"provider_ytdlp: {last_err}")
+        s = _session(DESKTOP_UA)
+        home = _safe_get("https://musicaldown.com/", session=s, timeout=6)
+        if home is None:
+            return None
+        token = None
+        m = re.search(r'name="token"\s+value="([^"]+)"', home.text or "")
+        if m:
+            token = m.group(1)
+        data = {"url": url, "submit": "Download"}
+        if token:
+            data["token"] = token
+        r = _safe_post(
+            "https://musicaldown.com/download", session=s, data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Referer": "https://musicaldown.com/"},
+            timeout=PROVIDER_TIMEOUT,
+        )
+        if r is None or getattr(r, "status_code", 0) != 200:
+            return None
+        html = r.text or ""
+        links = re.findall(r'href="(https?://[^"]+\.mp4[^"]*)"', html, re.I)
+        links += re.findall(r'href="(https?://[^"]+)"[^>]*>\s*(?:Download|MP4|Without|HD)', html, re.I)
+        for link in links:
+            if any(x in link for x in (".mp4", "video", "cdn", "byte", "tiktok")):
+                return _result(link, source="musicaldown", webpage_url=url)
+    except Exception as e:
+        logger.debug("musicaldown: %s", e)
     return None
 
 
-PROVIDERS: list[tuple[str, Callable[[str], Optional[dict]]]] = [
+def provider_ssstik(url: str) -> Optional[dict]:
+    try:
+        s = _session(DESKTOP_UA)
+        home = _safe_get("https://ssstik.io/en", session=s, timeout=6)
+        if home is None:
+            return None
+        tt = None
+        m = re.search(r's_tt\s*=\s*[\'"]([^\'"]+)', home.text or "")
+        if m:
+            tt = m.group(1)
+        r = _safe_post(
+            "https://ssstik.io/abc?url=dl", session=s,
+            data={"id": url, "locale": "en", "tt": tt or "0"},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "HX-Request": "true", "HX-Target": "target",
+                "HX-Current-URL": "https://ssstik.io/en",
+                "Referer": "https://ssstik.io/en",
+            },
+            timeout=PROVIDER_TIMEOUT,
+        )
+        if r is None or getattr(r, "status_code", 0) != 200:
+            return None
+        for link in re.findall(r'href="(https?://[^"]+)"', r.text or ""):
+            if any(x in link for x in (".mp4", "/dl/", "cdn", "video", "byte")):
+                return _result(link, source="ssstik", webpage_url=url)
+    except Exception as e:
+        logger.debug("ssstik: %s", e)
+    return None
+
+
+def provider_snaptik(url: str) -> Optional[dict]:
+    for base in ("https://snaptik.app", "https://snaptik.pro"):
+        try:
+            s = _session(DESKTOP_UA)
+            home = _safe_get(f"{base}/en2", session=s, timeout=6) or _safe_get(f"{base}/", session=s, timeout=6)
+            token = None
+            if home is not None:
+                m = re.search(r'name="token"\s+value="([^"]+)"', home.text or "")
+                if m:
+                    token = m.group(1)
+            data = {"url": url}
+            if token:
+                data["token"] = token
+            r = _safe_post(f"{base}/abc2.php", session=s, data=data,
+                           headers={"Content-Type": "application/x-www-form-urlencoded",
+                                    "Referer": f"{base}/"}, timeout=PROVIDER_TIMEOUT)
+            if r is None or getattr(r, "status_code", 0) != 200:
+                continue
+            for link in re.findall(r'href="(https?://[^"]+)"', r.text or ""):
+                if any(x in link for x in (".mp4", "cdn", "video", "byte", "tiktokcdn")):
+                    return _result(link, source="snaptik", webpage_url=url)
+        except Exception as e:
+            logger.debug("snaptik %s: %s", base, e)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider ladders
+# ---------------------------------------------------------------------------
+
+# Fast ladder: the strategies that answer in a couple of seconds.
+PROVIDERS: list = [
     ("aweme", provider_aweme),
     ("ytdlp", provider_ytdlp),
     ("page_json", provider_page_json),
     ("tikwm", provider_tikwm),
     ("oembed", provider_oembed),
+]
+# Only consulted when the fast ladder finds nothing at all.
+SECONDARY_PROVIDERS: list = [
     ("ssstik", provider_ssstik),
     ("snaptik", provider_snaptik),
     ("musicaldown", provider_musicaldown),
-    ("tikdown", provider_tikdown),
 ]
 
 
-def _build_download_candidates(candidates: list[tuple[int, str, dict]]) -> list[dict]:
-    out: list[dict] = []
-    seen: set[str] = set()
+# ---------------------------------------------------------------------------
+# Failure notes + classification
+# ---------------------------------------------------------------------------
+
+_notes_lock = threading.Lock()
+_failure_notes: dict = {}
+
+
+def _note_failure(url: str, message: str) -> None:
+    if not message:
+        return
+    with _notes_lock:
+        bucket = _failure_notes.setdefault(url, [])
+        if len(bucket) < 12:
+            bucket.append(str(message)[:300])
+
+
+def _take_failure_notes(url: str) -> list:
+    with _notes_lock:
+        return _failure_notes.pop(url, [])
+
+
+_CLASSIFY_RULES = (
+    (R_IP_BLOCKED, ("ip address is blocked", "ip blocked", "blocked from accessing",
+                    "your ip", "captcha", "verify you are human")),
+    (R_RATE_LIMITED, ("rate limit", "too many requests", "429", "slow down")),
+    (R_AGE, ("age-restricted", "age restricted", "confirm your age", "age gate",
+             "sensitive content", "inappropriate for some users")),
+    (R_PRIVATE, ("private", "login required", "log in to", "author's privacy",
+                 "follow this account", "not available because the account")),
+    (R_REGION, ("not available in your country", "not available in your region",
+                "region", "geo-restricted", "geoblock", "in your country")),
+    (R_REMOVED, ("removed", "deleted", "no longer available", "status_code\":10202",
+                 "unavailable")),
+    (R_NOT_FOUND, ("not found", "does not exist", "doesn't exist", "status_code\":10204",
+                   "item_id", "video not found", "post not found")),
+    (R_NOT_A_POST, ("url parsing is failed", "invalid url", "unsupported url",
+                    "not a valid", "no video")),
+)
+
+
+def classify_failure(messages: list, url: str = "") -> str:
+    """Map provider messages onto one reason the bot can explain."""
+    blob = " ".join(str(m).lower() for m in messages if m)
+    for reason, needles in _CLASSIFY_RULES:
+        for needle in needles:
+            if needle in blob:
+                # "Url parsing is failed" on a well-formed id means the post is
+                # gone, not that the link was junk.
+                if needle == "url parsing is failed" and extract_video_id(url):
+                    return R_NOT_FOUND
+                return reason
+    return R_UNKNOWN
+
+
+# ---------------------------------------------------------------------------
+# Small TTL cache: analyze and download must not resolve the same link twice
+# ---------------------------------------------------------------------------
+
+_cache_lock = threading.Lock()
+_cache: dict = {}
+
+
+def _cache_get(url: str) -> Optional[dict]:
+    key = (url or "").strip()
+    with _cache_lock:
+        entry = _cache.get(key)
+        if not entry:
+            return None
+        expires, payload = entry
+        if expires < time.time():
+            _cache.pop(key, None)
+            return None
+        return dict(payload)
+
+
+def _cache_put(url: str, payload: dict, ttl: int = CACHE_TTL) -> None:
+    key = (url or "").strip()
+    with _cache_lock:
+        if len(_cache) >= CACHE_MAX:
+            for stale in sorted(_cache, key=lambda k: _cache[k][0])[: max(1, CACHE_MAX // 4)]:
+                _cache.pop(stale, None)
+        _cache[key] = (time.time() + ttl, dict(payload))
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+def _run_ladder(providers: list, target: str, budget: int, errors: list) -> list:
+    """Race a provider ladder; never block past `budget` seconds."""
+    candidates: list = []
+
+    def _run(item):
+        name, fn = item
+        try:
+            return name, fn(target)
+        except Exception as exc:  # a provider must never kill the resolve
+            logger.debug("TikTok provider %s crashed: %s", name, exc)
+            errors.append(f"{name}: {exc}")
+            return name, None
+
+    pool = ThreadPoolExecutor(max_workers=max(1, min(6, len(providers))))
+    grace = 2.0  # keep listening briefly after the first usable answer
+    try:
+        futures = {pool.submit(_run, p): p[0] for p in providers}
+        pending = set(futures)
+        deadline = time.monotonic() + budget
+        good_since = None
+        while pending:
+            now = time.monotonic()
+            if now >= deadline:
+                errors.append("resolve-deadline")
+                logger.info("TikTok resolve deadline hit after %ss", budget)
+                break
+            slice_timeout = min(deadline - now, grace) if good_since else (deadline - now)
+            done, pending = wait(pending, timeout=max(0.05, slice_timeout),
+                                 return_when="FIRST_COMPLETED")
+            if not done:
+                break  # grace expired with an answer in hand, or the deadline
+            for fut in done:
+                try:
+                    name, result = fut.result()
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+                if not result:
+                    continue
+                result["url"] = target
+                result.setdefault("webpage_url", target)
+                score = _score_result(result)
+                candidates.append((score, name, result))
+                logger.info("TikTok provider=%s score=%s source=%s", name, score, result.get("source"))
+                if good_since is None and score >= 1500 and (result.get("play_url") or result.get("images")):
+                    good_since = time.monotonic()
+    finally:
+        pool.shutdown(wait=False)
+    return candidates
+
+
+def _merge_metadata(best: dict, others: list) -> dict:
+    """Fill gaps in the winning result from the other providers."""
+    fill_str = ("title", "uploader", "handle", "thumbnail", "music_title", "music_author")
+    for _score, _name, other in others:
+        if not other:
+            continue
+        for field in fill_str:
+            if not best.get(field) and other.get(field):
+                best[field] = other[field]
+        for field in ("duration", "width", "height", "size", "music_url", "create_time"):
+            if not best.get(field) and other.get(field):
+                best[field] = other[field]
+        if not best.get("stats") and other.get("stats"):
+            best["stats"] = other["stats"]
+        if not best.get("images") and other.get("images"):
+            best["images"] = other["images"]
+        if not best.get("post_id") and other.get("post_id"):
+            best["post_id"] = other["post_id"]
+    if best.get("title") in (None, "", "TikTok Video") and best.get("handle"):
+        best["title"] = f"TikTok @{best['handle']}"
+    return best
+
+
+def _build_download_candidates(candidates: list) -> list:
+    out: list = []
+    seen: set = set()
     for score, provider, result in candidates:
         urls = []
         if result.get("play_url"):
@@ -969,137 +1295,120 @@ def _build_download_candidates(candidates: list[tuple[int, str, dict]]) -> list[
                 "score": score - idx,
                 "play_url": play,
                 "height": int(result.get("height") or 0),
+                "watermarked": _looks_watermarked(play),
             })
             if len(out) >= 18:
                 return out
     return out
 
 
+def resolve_tiktok_ex(url: str) -> dict:
+    """Resolve a TikTok link. Returns {"ok", "result", "reason"} and never raises."""
+    if not url or "tiktok" not in url.lower():
+        return {"ok": False, "result": None, "reason": R_NOT_A_POST}
+    cached = _cache_get(url)
+    if cached is not None:
+        return dict(cached)
+
+    errors: list = []
+    target, link_reason = expand_tiktok_url_detail(url)
+    if link_reason:
+        payload = {"ok": False, "result": None, "reason": link_reason}
+        _cache_put(url, payload, ttl=120)
+        return dict(payload)
+
+    candidates = _run_ladder(PROVIDERS, target, RESOLVE_DEADLINE, errors)
+    if not candidates:
+        candidates = _run_ladder(SECONDARY_PROVIDERS, target, SECONDARY_TIER_BUDGET, errors)
+
+    if not candidates:
+        notes = _take_failure_notes(url) + _take_failure_notes(target)
+        reason = classify_failure(notes + errors, target or url)
+        logger.warning("TikTok resolve FAILED %s reason=%s notes=%s", url, reason, (notes or errors)[:3])
+        payload = {"ok": False, "result": None, "reason": reason}
+        _cache_put(url, payload, ttl=90)
+        return dict(payload)
+
+    playable = [c for c in candidates if c[2].get("play_url") or c[2].get("images")]
+    if not playable:
+        # Only metadata came back (e.g. an error page's og: tags). That is not a
+        # download, so report the real reason instead of a fake success.
+        notes = _take_failure_notes(url) + _take_failure_notes(target)
+        reason = classify_failure(notes + errors, target or url)
+        if reason == R_UNKNOWN and extract_video_id(target or url):
+            reason = R_NOT_FOUND
+        logger.warning("TikTok resolve metadata-only %s reason=%s", url, reason)
+        payload = {"ok": False, "result": None, "reason": reason}
+        _cache_put(url, payload, ttl=90)
+        return dict(payload)
+    candidates = playable
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    score, name, result = candidates[0]
+    result = _merge_metadata(result, candidates[1:5])
+    # Providers rarely report a resolution for TikTok. Read it from the stream
+    # itself so the bot can offer a real quality instead of a bare "best".
+    if result.get("play_url") and not result.get("height"):
+        width, height = probe_mp4_dimensions(str(result["play_url"]))
+        if height:
+            result["width"], result["height"] = width, height
+    result["provider_score"] = score
+    result["provider_candidates"] = [
+        {"provider": n, "score": s, "source": r.get("source"),
+         "has_play": bool(r.get("play_url")), "images": len(r.get("images") or [])}
+        for s, n, r in candidates[:5]
+    ]
+    result["download_candidates"] = _build_download_candidates(candidates)
+    result["url"] = url
+    result.setdefault("webpage_url", target)
+    _take_failure_notes(url)
+    _take_failure_notes(target)
+    payload = {"ok": True, "result": result, "reason": None}
+    _cache_put(url, payload)
+    logger.info("TikTok resolve OK via %s score=%s candidates=%s", name, score, len(candidates))
+    return dict(payload)
+
+
 def resolve_tiktok(url: str) -> Optional[dict]:
-    """
-    Expand short URL, run independent providers in parallel, then choose the
-    strongest verified candidate. This is intentionally not "first success wins":
-    TikTok mirrors often return expired/low-quality links, so we score candidates.
-    """
+    """Resolve a TikTok link to a normalised payload, or None."""
+    payload = resolve_tiktok_ex(url)
+    return payload.get("result") if payload.get("ok") else None
+
+
+# ---------------------------------------------------------------------------
+# Bot-facing entry point
+# ---------------------------------------------------------------------------
+
+def _qualities_for(data: dict) -> list:
+    """Real quality options only: a height we actually know about."""
+    if (data.get("media_type") or "video") != "video":
+        return []
+    height = int(data.get("height") or 0)
+    width = int(data.get("width") or 0)
+    if height and width:
+        short_side = min(height, width)
+    elif height:
+        # Vertical video: the labelled quality is the short side.
+        short_side = height if height <= 1280 else int(height * 9 / 16)
+    else:
+        short_side = 0
+    out: list = []
+    if short_side >= 360:
+        label = "1080p" if short_side >= 1000 else ("720p" if short_side >= 700 else f"{short_side}p")
+        out.append({"label": label, "format_id": "best", "has_audio": True})
+    out.append({"label": "best", "format_id": "best", "has_audio": True})
+    return out
+
+
+def scrape_tiktok(url: str) -> dict:
+    """Public entry used by downloader.analyze_url / download_video. Never raises."""
     try:
-        expanded = expand_tiktok_url(url)
-    except Exception:
-        expanded = url
-
-    candidates: list[tuple[int, str, dict]] = []
-    errors: list[str] = []
-
-    def _run(name_fn):
-        name, fn = name_fn
-        try:
-            return name, fn(expanded)
-        except Exception as e:
-            logger.debug(f"TikTok provider {name} crashed: {e}")
-            return name, None
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = {pool.submit(_run, p): p[0] for p in PROVIDERS}
-        try:
-            for fut in as_completed(futures, timeout=PROVIDER_TIMEOUT + 8):
-                try:
-                    name, result = fut.result()
-                except Exception as e:
-                    errors.append(str(e))
-                    continue
-                if not result:
-                    continue
-                result["url"] = url
-                result.setdefault("webpage_url", expanded)
-                score = _score_result(result)
-                candidates.append((score, name, result))
-                logger.info("TikTok provider=%s score=%s source=%s", name, score, result.get("source"))
-        except TimeoutError:
-            errors.append("provider-race-timeout")
-            for f in futures:
-                f.cancel()
-
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        score, name, result = candidates[0]
-        result["provider_score"] = score
-        result["provider_candidates"] = [
-            {"provider": n, "score": s, "source": r.get("source"), "has_play": bool(r.get("play_url")), "images": len(r.get("images") or [])}
-            for s, n, r in candidates[:5]
-        ]
-        # Keep a ranked direct-download matrix for the engine. A single TikTok
-        # mirror/CDN URL may expire, geoblock, or be muted; trying verified peers
-        # dramatically improves real-world success without re-resolving.
-        result["download_candidates"] = _build_download_candidates(candidates)
-        logger.info("TikTok resolve OK via %s score=%s candidates=%s", name, score, len(candidates))
-        return result
-
-    logger.warning(f"TikTok resolve FAILED for {url} errors={errors[:3]}")
-    return None
-
-
-def scrape_tiktok(url: str) -> Optional[dict]:
-    """
-    Public entry used by downloader.analyze_url / download_video.
-    Adds quality list expected by the bot UI. Never raises.
-    """
-    try:
-        data = resolve_tiktok(url)
-        if not data:
-            # Minimal stub so the bot can still show a friendly error instead of crashing
-            return {
-                "title": "TikTok Video",
-                "uploader": "TikTok User",
-                "duration": 0,
-                "thumbnail": "",
-                "platform": "TikTok",
-                "media_type": "video",
-                "url": url,
-                "webpage_url": url,
-                "play_url": None,
-                "qualities": [{"label": "Best", "format_id": "best", "has_audio": True}],
-                "source": "failed",
-            }
-
-        height = int(data.get("height") or 0)
-        images = [u for u in (data.get("images") or []) if u and str(u).startswith("http")]
-        media_type = "album" if len(images) >= 2 else ("image" if len(images) == 1 else "video")
-        qualities = [] if media_type != "video" else [{"label": "Best", "format_id": "best", "has_audio": True}]
-        if media_type == "video" and height >= 360:
-            qualities.append({"label": f"{height}p", "format_id": "best", "has_audio": True})
-
-        return {
-            "title": data.get("title") or "TikTok Video",
-            "uploader": data.get("uploader") or "TikTok User",
-            "duration": data.get("duration") or 0,
-            "thumbnail": data.get("thumbnail") or (images[0] if images else ""),
-            "platform": "TikTok",
-            "media_type": media_type,
-            "url": data.get("webpage_url") or url,
-            "webpage_url": data.get("webpage_url") or url,
-            "play_url": data.get("play_url"),
-            "music_url": data.get("music_url"),
-            "images": images,
-            "image_url": images[0] if len(images) == 1 else None,
-            "album_items": [
-                {
-                    "title": f"{data.get('title') or 'TikTok Photo'} #{i + 1}",
-                    "url": img,
-                    "thumbnail": img,
-                    "image_url": img,
-                    "type": "image",
-                    "id": str(i),
-                }
-                for i, img in enumerate(images[:10])
-            ] if len(images) >= 2 else [],
-            "qualities": qualities,
-            "video_id": extract_video_id(data.get("webpage_url") or url),
-            "source": data.get("source") or "unknown",
-            "provider_score": data.get("provider_score"),
-            "provider_candidates": data.get("provider_candidates") or [],
-            "download_candidates": data.get("download_candidates") or [],
-        }
-    except Exception as e:
-        logger.error(f"scrape_tiktok fatal (swallowed): {e}")
+        payload = resolve_tiktok_ex(url)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.error("scrape_tiktok fatal (swallowed): %s", exc)
+        payload = {"ok": False, "result": None, "reason": R_UNKNOWN}
+    data = payload.get("result")
+    if not data:
+        reason = payload.get("reason") or R_UNKNOWN
         return {
             "title": "TikTok Video",
             "uploader": "TikTok User",
@@ -1110,200 +1419,213 @@ def scrape_tiktok(url: str) -> Optional[dict]:
             "url": url,
             "webpage_url": url,
             "play_url": None,
-            "qualities": [{"label": "Best", "format_id": "best", "has_audio": True}],
-            "source": "error",
+            "qualities": [],
+            "downloadable": False,
+            "source": "failed",
+            "error_reason": reason,
+            "user_message_key": REASON_TEXT_KEYS.get(reason, "tiktok_busy"),
         }
+
+    images = [u for u in (data.get("images") or []) if u and str(u).startswith("http")]
+    media_type = "album" if len(images) >= 2 else ("image" if len(images) == 1 else "video")
+    play_url = data.get("play_url") or ""
+    if media_type != "video":
+        play_url = ""  # photo post: the stream field never carries its music track
+    return {
+        "title": data.get("title") or "TikTok Video",
+        "uploader": data.get("uploader") or "TikTok User",
+        "handle": data.get("handle") or "",
+        "duration": int(data.get("duration") or 0),
+        "thumbnail": data.get("thumbnail") or (images[0] if images else ""),
+        "platform": "TikTok",
+        "media_type": media_type,
+        "url": data.get("webpage_url") or url,
+        "webpage_url": data.get("webpage_url") or url,
+        "play_url": play_url or None,
+        "music_url": data.get("music_url"),
+        "music_title": data.get("music_title") or "",
+        "width": int(data.get("width") or 0),
+        "height": int(data.get("height") or 0),
+        "size": int(data.get("size") or 0),
+        "stats": data.get("stats") or {},
+        "images": images,
+        "image_url": images[0] if len(images) == 1 else None,
+        "album_items": [
+            {
+                "title": f"{data.get('title') or 'TikTok Photo'} #{i + 1}",
+                "url": img,
+                "thumbnail": img,
+                "image_url": img,
+                "type": "image",
+                "id": str(i),
+            }
+            for i, img in enumerate(images[:35])
+        ] if len(images) >= 2 else [],
+        "qualities": _qualities_for({**data, "media_type": media_type}),
+        "video_id": extract_video_id(data.get("webpage_url") or url),
+        "downloadable": bool(play_url or images),
+        "source": data.get("source") or "unknown",
+        "provider_score": data.get("provider_score"),
+        "provider_candidates": data.get("provider_candidates") or [],
+        "download_candidates": data.get("download_candidates") or [],
+        "error_reason": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+
+_DL_HEADER_SETS = (
+    {"User-Agent": MOBILE_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
+    {"User-Agent": DESKTOP_UA, "Referer": "https://www.tiktok.com/", "Accept": "video/mp4,video/*,*/*"},
+    {"User-Agent": ANDROID_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
+)
+
+
+def _open_stream(url: str, headers: dict, timeout: int):
+    """Open a streaming response with curl_cffi, then plain requests.
+
+    curl_cffi responses are not context managers in every supported version,
+    so callers must close them explicitly - never `with response`.
+    """
+    try:
+        r = tls.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+        if r is not None:
+            return r
+    except Exception as exc:
+        logger.debug("tls stream failed: %s", exc)
+    try:
+        s = _session(headers.get("User-Agent") or DESKTOP_UA)
+        return s.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+    except Exception as exc:
+        logger.debug("requests stream failed: %s", exc)
+        return None
+
+
+def _stream_to_file(response, path: str) -> Optional[str]:
+    """Write a streamed response to disk with size guard and content sniffing."""
+    from services.downloader import FileTooLargeError
+
+    written = 0
+    first = True
+    with open(path, "wb") as f:
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            if not chunk:
+                continue
+            if first:
+                first = False
+                sample = chunk.lstrip()[:16].lower()
+                if sample.startswith((b"<!doctype", b"<html", b"{", b"[")):
+                    f.close()
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    return None
+            written += len(chunk)
+            if written > MAX_FILE_SIZE_BYTES:
+                f.close()
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                raise FileTooLargeError(size_bytes=written, limit_bytes=MAX_FILE_SIZE_BYTES)
+            f.write(chunk)
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    if size > 1000:
+        return path
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return None
+
+
+def _download_stream(url: str, out_path: str, *, suffix: str, content_hint: str = "") -> Optional[str]:
+    """Shared retry loop for TikTok CDN media."""
+    from services.downloader import FileTooLargeError
+
+    if not url or not str(url).startswith("http"):
+        return None
+    path = out_path if out_path.endswith(suffix) else out_path + suffix
+    last_error: Optional[str] = None
+    for attempt in range(MAX_RETRIES + 1):
+        headers = dict(_DL_HEADER_SETS[attempt % len(_DL_HEADER_SETS)])
+        if content_hint:
+            headers["Accept"] = content_hint
+        response = _open_stream(url, headers, DOWNLOAD_TIMEOUT)
+        if response is None:
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        try:
+            status = getattr(response, "status_code", 0)
+            if status not in (200, 206):
+                last_error = f"status {status}"
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            ctype = (response.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype or "application/json" in ctype:
+                last_error = f"content-type {ctype}"
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            declared = str(response.headers.get("Content-Length") or "")
+            if declared.isdigit() and int(declared) > MAX_FILE_SIZE_BYTES:
+                raise FileTooLargeError(size_bytes=int(declared), limit_bytes=MAX_FILE_SIZE_BYTES)
+            result = _stream_to_file(response, path)
+            if result:
+                return result
+            last_error = "empty or non-media body"
+        except FileTooLargeError:
+            raise
+        except Exception as exc:
+            last_error = str(exc)
+            logger.debug("tiktok stream attempt %s failed: %s", attempt, exc)
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+        time.sleep(0.4 * (attempt + 1))
+    if last_error:
+        logger.info("TikTok download gave up (%s): %s", last_error, url[:90])
+    return None
 
 
 def download_tiktok_direct(play_url: str, out_path: str) -> Optional[str]:
-    """
-    Stream CDN bytes to disk with retries.
-
-    Aborts mid-stream (and raises) when transferred size exceeds MAX_FILE_SIZE_BYTES
-    so a large remote file never fully lands on disk. Other failures return None.
-    """
-    # Local import avoids hard coupling for callers that only resolve metadata.
-    from services.downloader import FileTooLargeError
-
-    if not play_url or not str(play_url).startswith("http"):
-        return None
-    path = out_path if out_path.endswith((".mp4", ".webm", ".mov")) else out_path + ".mp4"
-    headers_list = [
-        {"User-Agent": MOBILE_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
-        {"User-Agent": DESKTOP_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
-        {"User-Agent": ANDROID_UA, "Referer": "https://www.tiktok.com/", "Accept": "video/mp4,*/*"},
-    ]
-    for attempt in range(MAX_RETRIES + 1):
-        headers = headers_list[attempt % len(headers_list)]
-        try:
-            try:
-                response_ctx = tls.get(
-                    play_url,
-                    headers=headers,
-                    timeout=DOWNLOAD_TIMEOUT,
-                    stream=True,
-                    allow_redirects=True,
-                )
-                if response_ctx is None:
-                    s = _session(headers["User-Agent"])
-                    response_ctx = s.get(play_url, headers=headers, timeout=DOWNLOAD_TIMEOUT, stream=True)
-            except Exception:
-                s = _session(headers["User-Agent"])
-                response_ctx = s.get(play_url, headers=headers, timeout=DOWNLOAD_TIMEOUT, stream=True)
-            with response_ctx as r:
-                if r.status_code not in (200, 206):
-                    logger.debug(f"direct status {r.status_code} attempt {attempt}")
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-
-                ctype = (r.headers.get("Content-Type") or "").lower()
-                if "text/html" in ctype or "application/json" in ctype:
-                    logger.debug(f"direct non-video content-type {ctype} attempt {attempt}")
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-
-                # Pre-abort when CDN advertises an oversize body.
-                cl = r.headers.get("Content-Length")
-                if cl:
-                    try:
-                        if int(cl) > MAX_FILE_SIZE_BYTES:
-                            raise FileTooLargeError(
-                                size_bytes=int(cl),
-                                limit_bytes=MAX_FILE_SIZE_BYTES,
-                            )
-                    except ValueError:
-                        pass
-
-                written = 0
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=256 * 1024):
-                        if not chunk:
-                            continue
-                        written += len(chunk)
-                        if written > MAX_FILE_SIZE_BYTES:
-                            f.close()
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
-                            raise FileTooLargeError(
-                                size_bytes=written,
-                                limit_bytes=MAX_FILE_SIZE_BYTES,
-                            )
-                        f.write(chunk)
-                size = os.path.getsize(path) if os.path.exists(path) else 0
-                if size > 1000:
-                    return path
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        except FileTooLargeError:
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
-            raise
-        except Exception as e:
-            logger.debug(f"direct download attempt {attempt}: {e}")
-            time.sleep(0.5 * (attempt + 1))
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
-    return None
+    """Stream a TikTok video stream to disk (no-watermark preferred by caller)."""
+    return _download_stream(play_url, out_path, suffix=".mp4", content_hint="video/mp4,video/*,*/*")
 
 
 def download_tiktok_audio_direct(music_url: str, out_path: str) -> Optional[str]:
-    """Stream TikTok's original music URL to disk with light content verification.
+    """Stream TikTok's own music/sound file to disk (raw bytes; caller converts)."""
+    return _download_stream(music_url, out_path, suffix=".audio", content_hint="audio/*,*/*")
 
-    The `music` field is usually a direct MP3/AAC CDN link. Accepting it lets
-    TikTok audio keep working even when yt-dlp's TikTok extractor is blocked.
-    Returns None on non-audio responses so callers fall back to yt-dlp.
-    """
-    from services.downloader import FileTooLargeError
 
-    if not music_url or not str(music_url).startswith("http"):
+def download_tiktok_image(image_url: str, out_path: str) -> Optional[str]:
+    """Save one slide of a photo post."""
+    if not image_url or not str(image_url).startswith("http"):
         return None
-    path = out_path if out_path.endswith((".mp3", ".m4a", ".aac", ".opus")) else out_path + ".mp3"
-    headers_list = [
-        {"User-Agent": MOBILE_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
-        {"User-Agent": DESKTOP_UA, "Referer": "https://www.tiktok.com/", "Accept": "*/*"},
-    ]
-    for attempt in range(MAX_RETRIES + 1):
-        headers = headers_list[attempt % len(headers_list)]
+    ext = ".jpg"
+    low = str(image_url).lower()
+    for candidate in (".jpg", ".jpeg", ".png", ".webp", ".heic"):
+        if candidate in low:
+            ext = candidate
+            break
+    path = out_path if out_path.endswith(ext) else out_path + ext
+    headers = {"User-Agent": MOBILE_UA, "Referer": "https://www.tiktok.com/", "Accept": "image/*,*/*"}
+    response = _open_stream(image_url, headers, 30)
+    if response is None:
+        return None
+    try:
+        if getattr(response, "status_code", 0) not in (200, 206):
+            return None
+        return _stream_to_file(response, path)
+    except Exception as exc:
+        logger.debug("tiktok image failed: %s", exc)
+        return None
+    finally:
         try:
-            try:
-                response_ctx = tls.get(
-                    music_url, headers=headers, timeout=DOWNLOAD_TIMEOUT,
-                    stream=True, allow_redirects=True,
-                )
-                if response_ctx is None:
-                    s = _session(headers["User-Agent"])
-                    response_ctx = s.get(music_url, headers=headers, timeout=DOWNLOAD_TIMEOUT, stream=True)
-            except Exception:
-                s = _session(headers["User-Agent"])
-                response_ctx = s.get(music_url, headers=headers, timeout=DOWNLOAD_TIMEOUT, stream=True)
-            with response_ctx as r:
-                if r.status_code not in (200, 206):
-                    continue
-                ctype = (r.headers.get("Content-Type") or "").lower()
-                if "text/html" in ctype or "application/json" in ctype:
-                    continue
-                cl = r.headers.get("Content-Length")
-                if cl:
-                    try:
-                        if int(cl) > MAX_FILE_SIZE_BYTES:
-                            raise FileTooLargeError(size_bytes=int(cl), limit_bytes=MAX_FILE_SIZE_BYTES)
-                    except ValueError:
-                        pass
-                written = 0
-                first_chunk = True
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=256 * 1024):
-                        if not chunk:
-                            continue
-                        if first_chunk:
-                            first_chunk = False
-                            sample = chunk.lstrip().lower()
-                            if sample.startswith((b"<!doctype html", b"<html", b"{", b"[")):
-                                f.close()
-                                try:
-                                    os.remove(path)
-                                except OSError:
-                                    pass
-                                return None
-                        written += len(chunk)
-                        if written > MAX_FILE_SIZE_BYTES:
-                            f.close()
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
-                            raise FileTooLargeError(size_bytes=written, limit_bytes=MAX_FILE_SIZE_BYTES)
-                        f.write(chunk)
-                size = os.path.getsize(path) if os.path.exists(path) else 0
-                if size > 1000:
-                    return path
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        except FileTooLargeError:
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
-            raise
-        except Exception as e:
-            logger.debug(f"tiktok audio direct attempt {attempt}: {e}")
-            time.sleep(0.3 * (attempt + 1))
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
-    return None
+            response.close()
+        except Exception:
+            pass
