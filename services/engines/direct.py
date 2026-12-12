@@ -5,6 +5,35 @@ from services.engines.generic import AudioFallbackEngine, EmbedFallbackEngine
 
 class ThreadsEngine(EmbedFallbackEngine):
     name = "ThreadsEnginePro"
+
+    async def analyze(self, url: str) -> dict | None:
+        """Threads needs a session now; never hand the UI an empty media card.
+
+        The public /embed page used to publish og:video / JSON-LD with the CDN
+        mp4. Measured on 2026-12-12 it returns the 284 KB SPA shell with no
+        og:video at all, so the resolver finds nothing and the generic yt-dlp
+        fallback (Threads support was dropped upstream) returns a shell that
+        still claims media_type "video" with zero qualities - the user sees an
+        empty card and no reason.
+        """
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Threads",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": True,
+            "error_reason": "th_login_required",
+            "user_message_key": "th_login_required",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "threads-embed", "ok": False}],
+            "engine_profile": "threads-embed-player+browser-impersonation",
+        }
     platform_label = "Threads"
     domains = ("threads.net", "www.threads.net")
     resolver_name = "resolve_threads"

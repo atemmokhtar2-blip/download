@@ -579,7 +579,7 @@ def _friendly_error(lang: str, info: dict) -> str:
         return t(lang, "region_blocked")
     if reason == "removed_or_not_found":
         return t(lang, "removed_or_not_found")
-    if isinstance(reason, str) and reason.startswith(("tiktok_", "ig_", "fb_", "yt_", "tw_", "pin_", "rd_", "sc_")):
+    if isinstance(reason, str) and reason.startswith(("tiktok_", "ig_", "fb_", "yt_", "tw_", "pin_", "rd_", "sc_", "th_")):
         text = t(lang, reason)
         if text and text != reason:
             return text
