@@ -11,6 +11,7 @@ Always prefers i.pinimg.com/originals/ when the variant exists.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from typing import Any
 from middlewares.cancellation import DownloadCancelledError
 
 import requests
+from urllib.parse import urlparse
 
 from utils import tls
 
@@ -94,6 +96,118 @@ def extract_pin_id(url: str) -> str | None:
         return m.group(1)
     m = re.search(r"(\d{10,})", url)
     return m.group(1) if m else None
+
+
+# Failure codes (machine readable, prefixed pin_ for _friendly_error).
+PIN_NOT_FOUND = "pin_not_found"
+PIN_LOGIN_REQUIRED = "pin_login_required"
+PIN_PRIVATE = "pin_private"
+PIN_BUSY = "pin_busy"
+PIN_NOT_A_POST = "pin_not_a_post"
+PIN_NETWORK = "pin_network"
+PIN_NO_MEDIA = "pin_no_media"
+
+
+def _failure_payload(url: str, code: str, *, pin_id: str | None = None,
+                     providers: list[dict] | None = None) -> dict:
+    """A truthful failure instead of the old bare None.
+
+    Pinterest closed unauthenticated single-pin reads in 2026: the pin page is a
+    JS shell, oembed answers 400, the legacy pidgets API answers 403 and
+    PinResource answers "Pin not found" for the opaque ``e1_...`` ids that the
+    site itself hands out. Returning None made the bot retry the generic
+    extractor and finally show "analysis failed" with no reason.
+    """
+    return {
+        "platform": "Pinterest",
+        "media_type": "unknown",
+        "url": url,
+        "webpage_url": url,
+        "media_id": pin_id or "",
+        "requires_login": code == PIN_LOGIN_REQUIRED,
+        "error_reason": code,
+        "user_message_key": code,
+        "provider_candidates": providers or [],
+        "engine_profile": "pinterest-rss+pin-resource+gallery-dl+html+cdn-probe",
+    }
+
+
+def _is_board_url(url: str) -> bool:
+    """A board or profile URL (no /pin/ segment) that Pinterest serves as RSS."""
+    path = urlparse(url).path.strip("/")
+    if not path or "/pin/" in f"/{path}/":
+        return False
+    parts = [p for p in path.split("/") if p]
+    if len(parts) in (1, 2):
+        # /<user>/ and /<user>/<board>/ both expose an RSS feed.
+        return True
+    return url.rstrip("/").endswith(".rss")
+
+
+def _from_board_rss(url: str, session: requests.Session) -> dict | None:
+    """Board/profile RSS: the one Pinterest surface still open without a login.
+
+    Verified live: ``https://www.pinterest.com/<user>/<board>.rss`` returns 25
+    real pins with titles and 236x thumbnails. Each thumbnail hash upgrades to
+    the original image on i.pinimg.com, so a board link becomes a downloadable
+    album instead of nothing.
+    """
+    rss_url = url.rstrip("/")
+    if not rss_url.endswith(".rss"):
+        rss_url = rss_url + ".rss"
+    try:
+        resp = session.get(rss_url, timeout=18)
+    except Exception as exc:
+        logger.info("Pinterest board RSS failed: %s", exc)
+        return None
+    if int(getattr(resp, "status_code", 0) or 0) != 200:
+        return None
+    xml = getattr(resp, "text", "") or ""
+    if "<item>" not in xml:
+        return None
+
+    items: list[dict] = []
+    for raw in re.findall(r"<item>(.*?)</item>", xml, re.S):
+        # Pinterest escapes the description HTML, so the thumbnail only shows up
+        # after unescaping (&lt;img src=&quot;...&quot;&gt;).
+        raw = html.unescape(raw)
+        link_m = re.search(r"<link>([^<]+)</link>", raw)
+        title_m = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", raw, re.S)
+        img_m = re.search(r'<img src="([^"]+)"', raw)
+        if not link_m or not img_m:
+            continue
+        img = img_m.group(1).replace("&quot;", "").strip()
+        title = re.sub(r"<[^>]+>", "", title_m.group(1) if title_m else "").strip()[:120]
+        items.append({
+            "title": title or f"pin_{len(items) + 1}",
+            "url": upgrade_to_originals(img),
+            "thumbnail": img,
+            "image_url": upgrade_to_originals(img),
+            "type": "image",
+            "id": extract_pin_id(link_m.group(1)) or str(len(items) + 1),
+            "link": link_m.group(1).strip(),
+        })
+    if not items:
+        return None
+    return {
+        "platform": "Pinterest",
+        "media_type": "album",
+        "title": f"Pinterest board ({len(items)} pins)",
+        "uploader": urlparse(url).path.strip('/').split('/')[0] or "Pinterest",
+        "duration": "Unknown",
+        "duration_secs": 0,
+        "thumbnail": items[0]["thumbnail"],
+        "qualities": [],
+        "audio_formats": [],
+        "image_url": None,
+        "album_items": items[:25],
+        "url": url,
+        "webpage_url": url,
+        "ext": "jpg",
+        "media_id": "",
+        "source": "board_rss",
+        "engine_profile": "pinterest-rss+pin-resource+gallery-dl+html+cdn-probe",
+    }
 
 
 def _is_placeholder(u: str) -> bool:
@@ -991,6 +1105,16 @@ def scrape_pinterest(url: str) -> dict | None:
     url = expand_pin_url(url, session)
     pin_id = extract_pin_id(url)
 
+    # A board or profile page is NOT a pin: the only surface Pinterest still
+    # serves without a login is its RSS feed. Running the pin providers here
+    # produced false positives (a random video scraped off the page) that
+    # outranked the real album.
+    if _is_board_url(url):
+        album = _from_board_rss(url, session)
+        if album:
+            return album
+        return _failure_payload(url, PIN_NOT_FOUND, providers=[{"provider": "board_rss", "ok": False}])
+
     candidates: list[dict] = []
 
     def add_candidate(candidate: dict | None):
@@ -1032,7 +1156,13 @@ def scrape_pinterest(url: str) -> dict | None:
             result["source"] = source
         return result
 
-    tasks = [run_pinterest_downloader, run_pin_resource, lambda: _from_gallery_dl(url), lambda: _from_html(url, session)]
+    tasks = [
+        lambda: _from_board_rss(url, session) if _is_board_url(url) else None,
+        run_pinterest_downloader,
+        run_pin_resource,
+        lambda: _from_gallery_dl(url),
+        lambda: _from_html(url, session),
+    ]
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(task) for task in tasks]
         for future in as_completed(futures, timeout=28):
@@ -1070,8 +1200,18 @@ def scrape_pinterest(url: str) -> dict | None:
         )
         return best
 
-    logger.warning("Pinterest extract failed for %s", url)
-    return None
+    logger.warning("Pinterest extract failed for %s (pin_id=%s)", url, pin_id)
+    if not pin_id and not _is_board_url(url):
+        return _failure_payload(url, PIN_NOT_A_POST)
+    return _failure_payload(
+        url,
+        PIN_LOGIN_REQUIRED,
+        pin_id=pin_id,
+        providers=[{"provider": "board_rss", "ok": False},
+                   {"provider": "pin_resource", "ok": False},
+                   {"provider": "gallery-dl", "ok": False},
+                   {"provider": "html", "ok": False}],
+    )
 
 
 def download_hls_video(play_url: str, out_path: str, cancel_check=None) -> str | None:
