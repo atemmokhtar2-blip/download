@@ -835,6 +835,7 @@ class DeezerEngine(AudioFallbackEngine):
 
 
 class PeerTubeEngine(EmbedFallbackEngine):
+    resolver_name = "resolve_peertube"
     name = "PeerTubeEnginePro"
     platform_label = "PeerTube"
     domains = (

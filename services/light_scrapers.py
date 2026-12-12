@@ -381,6 +381,112 @@ def resolve_mastodon(url: str) -> dict[str, Any] | None:
     return None
 
 
+# --------------------------------------------------------------------------- #
+# PeerTube — public /api/v1/videos/<id> (files carry size, resolution, label)
+# --------------------------------------------------------------------------- #
+_PEERTUBE_VIDEO_RE = re.compile(
+    r"https?://(?P<host>[^/]+)/(?:w/p/|w/|videos/watch/|videos/embed/)(?P<vid>[A-Za-z0-9\-]{6,64})",
+    re.I,
+)
+
+
+def resolve_peertube(url: str) -> dict[str, Any] | None:
+    """Resolve a PeerTube video through its instance's public API.
+
+    Every PeerTube instance answers /api/v1/videos/<id> without a token, and the
+    payload lists each file with its resolution label and byte size plus the
+    video duration — enough to expose the heights that actually exist and a
+    bitrate derived from size over duration, instead of the single unlabelled
+    "best" row the og:video fallback produced.
+    """
+    m = _PEERTUBE_VIDEO_RE.search(url or "")
+    if not m:
+        return None
+    host = m.group("host")
+    video_id = m.group("vid")
+
+    s = _session()
+    s.headers.update({"Accept": "application/json"})
+    try:
+        r = s.get(f"https://{host}/api/v1/videos/{video_id}", timeout=20)
+        if int(getattr(r, "status_code", 0) or 0) != 200:
+            return None
+        data = r.json()
+    except Exception as exc:
+        logger.debug("PeerTube API fetch failed for %s: %s", url, exc)
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    try:
+        duration_s = float(data.get("duration") or 0) or 0.0
+    except (TypeError, ValueError):
+        duration_s = 0.0
+
+    rows: list[tuple[int, int, str]] = []
+    for entry in (data.get("files") or []):
+        if not isinstance(entry, dict):
+            continue
+        resolution = entry.get("resolution") if isinstance(entry.get("resolution"), dict) else {}
+        try:
+            height = int(resolution.get("id") or 0)
+        except (TypeError, ValueError):
+            height = 0
+        file_url = str(entry.get("fileUrl") or "")
+        if height <= 0 or not file_url.startswith("http"):
+            continue
+        try:
+            size_bytes = int(entry.get("size") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        bitrate_kbps = int(round(size_bytes * 8 / duration_s / 1000)) if (size_bytes and duration_s) else 0
+        rows.append((height, bitrate_kbps, file_url))
+
+    if not rows:
+        # HLS-only instances: hand the playlist to the download layer's own
+        # HLS resolver rather than guessing.
+        playlists = [p for p in (data.get("streamingPlaylists") or []) if isinstance(p, dict)]
+        playlist_url = str((playlists[0].get("playlistUrl") if playlists else "") or "")
+        if not playlist_url.startswith("http"):
+            return None
+        rows = [(0, 0, playlist_url)]
+
+    rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    candidates = [row[2] for row in rows]
+    qualities = [
+        {
+            "label": f"{height}p",
+            "height": height,
+            "format_id": "best",
+            "bitrate_kbps": bitrate or None,
+            "measured": True,
+        }
+        for height, bitrate, _url in rows
+        if height > 0
+    ]
+
+    channel = data.get("channel") if isinstance(data.get("channel"), dict) else {}
+    uploader = channel.get("displayName") or channel.get("name")
+    thumbnail = data.get("thumbnailPath") or None
+    if thumbnail and thumbnail.startswith("/"):
+        thumbnail = f"https://{host}{thumbnail}"
+
+    return _video_payload(
+        url=url,
+        media_id=str(data.get("uuid") or video_id),
+        title=data.get("name"),
+        uploader=uploader,
+        duration=int(duration_s) or None,
+        platform="PeerTube",
+        thumbnail=thumbnail,
+        qualities=qualities or None,
+        candidates=candidates,
+        engine_profile=(
+            "peertube-api-files+measured" if qualities else "peertube-api-hls"
+        ),
+    )
+
+
 def resolve_vimeo(url: str) -> dict[str, Any] | None:
     """Resolve a Vimeo video from the player config JSON.
 
