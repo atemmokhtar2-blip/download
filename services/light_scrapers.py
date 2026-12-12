@@ -1329,9 +1329,12 @@ def resolve_dailymotion(url: str) -> dict[str, Any] | None:
             if not isinstance(candidate, str) or not candidate.startswith("http"):
                 continue
             low = candidate.lower()
-            if ".m3u8" in low or ".mpd" in low:
+            etype = str(entry.get("type") or "").lower()
+            # Dailymotion's HLS manifest URL carries no ".m3u8" suffix; only the
+            # entry type says what it is (application/x-mpegURL).
+            if ".m3u8" in low or ".mpd" in low or "mpegurl" in etype or "dash" in etype:
                 hls.append((q, candidate))
-            elif ".mp4" in low or "video/" in (entry.get("type") or "").lower():
+            elif ".mp4" in low or "video/" in etype:
                 mp4.append((q, candidate))
 
     rows = sorted(mp4, key=lambda row: row[0], reverse=True) + sorted(hls, key=lambda row: row[0], reverse=True)
@@ -1342,6 +1345,46 @@ def resolve_dailymotion(url: str) -> dict[str, Any] | None:
     for q, _u in mp4:
         if q and f"{q}p" not in labels and len(labels) < 7:
             labels.append(f"{q}p")
+
+    # Dailymotion now often serves ONE HLS manifest and no per-resolution MP4
+    # ladder (measured 2026-12-12: qualities = {"auto": [manifest.m3u8]}). The
+    # manifest is the only place the real renditions are described, so read it
+    # instead of shipping a single fake "best" row that the quality gate strips.
+    measured: list[dict] = []
+    if not labels and hls:
+        try:
+            from services import hls as hls_mod
+
+            manifest_url = sorted(hls, key=lambda row: row[0], reverse=True)[0][1]
+            mr = s.get(manifest_url, timeout=20)
+            if int(getattr(mr, "status_code", 0) or 0) == 200 and hls_mod.is_master_playlist(getattr(mr, "text", "")):
+                variants, _audio = hls_mod.parse_master_playlist(mr.text, manifest_url)
+                seen: set[int] = set()
+                for var in sorted(variants, key=lambda v: (v.height or 0, v.bandwidth or 0)):
+                    height = int(var.height or 0)
+                    if not height:
+                        continue
+                    bucket = 0
+                    for std in (144, 240, 360, 480, 720, 1080, 1440, 2160):
+                        if height >= std:
+                            bucket = std
+                    if not bucket or bucket in seen:
+                        continue
+                    seen.add(bucket)
+                    measured.append({
+                        "label": f"{bucket}p",
+                        "height": bucket,
+                        "format_id": "best",
+                        "bitrate_kbps": int(round((var.bandwidth or 0) / 1000)) or None,
+                        "measured": False,
+                        "has_audio": bool(var.has_audio),
+                    })
+                if measured:
+                    # Variant playlists first (they are what the downloader
+                    # resolves), master last as the fallback.
+                    rows = [(0, var.uri) for var in variants] + rows
+        except Exception as exc:
+            logger.debug("Dailymotion manifest inspection failed for %s: %s", url, exc)
 
     title = None
     thumbnail = None
@@ -1362,7 +1405,7 @@ def resolve_dailymotion(url: str) -> dict[str, Any] | None:
         duration=None,
         platform="Dailymotion",
         thumbnail=thumbnail,
-        qualities=[{"label": q, "format_id": "best"} for q in (labels or ["best"])],
+        qualities=measured or [{"label": q, "format_id": "best"} for q in (labels or ["best"])],
         candidates=[u for _, u in rows],
         engine_profile="dailymotion-player-metadata",
     )
