@@ -432,6 +432,99 @@ def _from_oembed(url: str) -> dict[str, Any] | None:
     return None
 
 
+def _post_id(url: str) -> str | None:
+    m = re.search(r"/comments/([a-z0-9]{4,10})", url) or re.search(r"redd\.it/([a-z0-9]{4,10})", url)
+    return m.group(1) if m else None
+
+
+def _from_embed(url: str) -> dict[str, Any] | None:
+    """Resolve a post through Reddit's public embed page.
+
+    Reddit answers /comments/<id>.json with a 403 from datacenter IPs, but the
+    embed renderer still serves the post: it carries the canonical subreddit,
+    the post type and every packaged-media rendition with bitrate and pixel
+    size, so quality can be measured instead of guessed.
+    """
+    post_id = _post_id(url)
+    if not post_id:
+        return None
+    sub = None
+    m = re.search(r"/r/([A-Za-z0-9_]+)/comments/", url)
+    if m:
+        sub = m.group(1)
+    for candidate_sub in ([sub] if sub else []) + ["pics"]:
+        try:
+            endpoint = f"https://embed.reddit.com/r/{candidate_sub}/comments/{post_id}/?showmedia=true"
+            resp = _get(endpoint)
+            if resp.status_code >= 400:
+                continue
+            body = html.unescape(resp.text).replace("\\/", "/")
+            if f"t3_{post_id}" not in body:
+                continue
+        except Exception:
+            continue
+        canonical = re.search(r'canonical-url-updater" value="([^"]+)"', body)
+        canonical_url = canonical.group(1) if canonical else None
+        real_sub = None
+        slug = None
+        if canonical_url:
+            cm = re.search(r'/r/([A-Za-z0-9_]+)/comments/[a-z0-9]+/([^/"]+)', canonical_url)
+            if cm:
+                real_sub, slug = cm.group(1), cm.group(2)
+        title = (slug.replace("_", " ").strip() if slug else "") or "Reddit media"
+        renditions = []
+        for bitrate, height, width, media_url in re.findall(
+            r'"bitrateBps":(\d+),"dimensions":\{"height":(\d+),"width":(\d+)\},'
+            r'"url":"(https://packaged-media\.redd\.it[^"]+)"',
+            body,
+        ):
+            clean = media_url.replace("&amp;", "&")
+            renditions.append({
+                "url": clean,
+                "height": int(height),
+                "width": int(width),
+                "bitrate": int(bitrate),
+                "container": "mp4",
+            })
+        images: list[str] = []
+        for img in re.findall(r'https://i\.redd\.it/[^"\s\\]+', body):
+            clean = img.replace("&amp;", "&")
+            if clean not in images:
+                images.append(clean)
+        base = {
+            "platform": "Reddit",
+            "title": title,
+            "source": "reddit-embed",
+            "webpage_url": canonical_url or url,
+            "subreddit": real_sub or sub,
+        }
+        if renditions:
+            renditions.sort(key=lambda r: (r["height"], r["bitrate"]), reverse=True)
+            best = renditions[0]
+            base.update({
+                "media_type": "video",
+                "play_url": best["url"],
+                "video_url": best["url"],
+                "width": best["width"],
+                "height": best["height"],
+                "bitrate": best["bitrate"],
+                "variants": renditions,
+                "thumbnail": images[0] if images else None,
+            })
+            return base
+        if images:
+            base.update({
+                "media_type": "album" if len(images) > 1 else "image",
+                "image_url": images[0],
+                "images": images,
+                "album_items": images,
+                "thumbnail": images[0],
+            })
+            return base
+        return None
+    return None
+
+
 def _from_ytdlp(url: str) -> dict[str, Any] | None:
     try:
         import yt_dlp
@@ -506,7 +599,7 @@ def _score_result(result: dict[str, Any] | None) -> int:
         return 5
     score = 0
     src = result.get("source")
-    score += {"reddit-json": 280, "yt-dlp": 230, "reddit-oembed": 90}.get(src, 20)
+    score += {"reddit-json": 280, "reddit-embed": 300, "yt-dlp": 230, "reddit-oembed": 90}.get(src, 20)
     mt = result.get("media_type")
     if mt == "video" and result.get("play_url"):
         score += 900
@@ -531,6 +624,7 @@ def scrape_reddit(url: str) -> dict[str, Any] | None:
     normalized = normalize_reddit_url(url)
     providers = [
         ("reddit-json", _from_reddit_json, normalized),
+        ("reddit-embed", _from_embed, normalized),
         ("yt-dlp", _from_ytdlp, normalized),
         ("reddit-oembed", _from_oembed, normalized),
     ]
@@ -569,7 +663,7 @@ def scrape_reddit(url: str) -> dict[str, Any] | None:
         return _failure_payload(normalized, code, providers=candidates)
     best["provider_score"] = _score_result(best)
     best["provider_candidates"] = sorted(candidates, key=lambda x: x.get("score", -1), reverse=True)
-    best["engine_profile"] = "reddit-json+ytdlp+oembed+cdn-probe"
+    best["engine_profile"] = "reddit-embed+reddit-json+ytdlp+oembed+cdn-probe"
     best["resolved_url"] = normalized
     download_logger.info("RedditEnginePro selected source=%s score=%s elapsed=%.2fs", best.get("source"), best.get("provider_score"), time.time() - started)
     return best

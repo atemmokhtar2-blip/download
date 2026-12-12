@@ -135,3 +135,32 @@ def test_friendly_error_maps_every_reddit_code():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# --- the embed tier: what actually works from the server -------------------
+
+_EMBED_HTML = """<div id="canonical-url-updater" value="https://www.reddit.com/r/pics/comments/1vakc7c/guy_who_knows_how_to_pogo_with_a_stick/"></div>
+<shreddit-screenview-data data="{"post":{"id":"t3_1vakc7c","url":"https://v.redd.it/jwrugfnvxagh1","type":"video"}}"></shreddit-screenview-data>
+{"source":{"bitrateBps":373590,"dimensions":{"height":640,"width":296},"url":"https://packaged-media.redd.it/jwrugfnvxagh1/pb/m2-res_640p.mp4?m=DASHPlaylist.mpd"}},
+{"source":{"bitrateBps":1859246,"dimensions":{"height":1280,"width":720},"url":"https://packaged-media.redd.it/jwrugfnvxagh1/pb/m2-res_1280p.mp4?m=DASHPlaylist.mpd"}}"""
+
+
+class _TextResp(_Resp):
+    def __init__(self, status=200, text=""):
+        super().__init__(status)
+        self.text = text
+
+
+def test_embed_tier_measures_the_top_rendition(monkeypatch):
+    monkeypatch.setattr(rd, "_get", lambda url, mobile=False: _TextResp(200, _EMBED_HTML))
+    out = rd._from_embed("https://www.reddit.com/r/pics/comments/1vakc7c/guy_who_knows_how_to_pogo_with_a_stick/")
+    assert out["media_type"] == "video"
+    assert out["height"] == 1280 and out["width"] == 720
+    assert out["bitrate"] == 1859246
+    assert "1280p" in out["play_url"]
+    assert out["title"] == "guy who knows how to pogo with a stick"
+
+
+def test_embed_tier_ignores_a_page_for_another_post(monkeypatch):
+    monkeypatch.setattr(rd, "_get", lambda url, mobile=False: _TextResp(200, _EMBED_HTML))
+    assert rd._from_embed("https://www.reddit.com/r/pics/comments/1zzzzzz/nope/") is None
