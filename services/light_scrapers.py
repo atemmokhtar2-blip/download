@@ -288,9 +288,98 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
                 if height and f"{height}p" not in labels and len(labels) < 6:
                     labels.append(f"{height}p")
 
+        measured: list[dict] = []
+        ladder: list[str] = []
+        manifest_url = ""
         if not candidates:
-            # No progressive variant -> let yt-dlp handle the adaptive merge.
-            return None
+            # Measured 2026-12-12: Vimeo's adaptive streams are DRM-protected
+            # (request.drm.cdms lists fairplay/playready/widevine and the signed
+            # playlist path sits under /drm/). Nothing downloadable exists behind
+            # them, so say that plainly instead of returning nothing and letting
+            # the bot answer with a generic failure.
+            drm = ((data.get("request") or {}).get("drm") or {})
+            drm_systems = sorted((drm.get("cdms") or {}).keys())
+            hls_probe = str(
+                ((files.get("hls") or {}).get("cdns") or {}).get(
+                    ((files.get("hls") or {}).get("default_cdn") or "")
+                ) or ""
+            )
+            if drm_systems or "/drm/" in hls_probe:
+                return {
+                    "platform": "Vimeo",
+                    "media_type": "unknown",
+                    "url": url,
+                    "webpage_url": url,
+                    "media_id": video_id,
+                    "requires_login": False,
+                    "error_reason": "vimeo_drm_protected",
+                    "user_message_key": "vimeo_drm_protected",
+                    "qualities": [],
+                    "album_items": [],
+                    "image_url": None,
+                    "provider_candidates": [{
+                        "provider": "vimeo-player-config",
+                        "ok": False,
+                        "error": "drm:" + ",".join(drm_systems),
+                    }],
+                    "engine_profile": "vimeo-player-config+drm-detected",
+                }
+        if not candidates:
+            # Measured 2026-12-12: Vimeo now ships DASH/HLS only for many videos
+            # (request.files.progressive is an empty list) while the player config
+            # still carries the signed HLS master under request.files.hls.cdns.
+            # Read that master and build a real ladder from it instead of giving
+            # up and handing the link to yt-dlp, which needs a login.
+            from services import hls as hls_mod
+
+            hls_files = files.get("hls") or {}
+            cdns = hls_files.get("cdns") or {}
+            default_cdn = hls_files.get("default_cdn") or ""
+            entry = cdns.get(default_cdn) or next(iter(cdns.values()), None) or {}
+            manifest_url = str(entry.get("url") or entry.get("avc_url") or "")
+            if not manifest_url.startswith("http"):
+                return None
+            try:
+                mr = s.get(manifest_url, timeout=20)
+            except Exception:
+                return None
+            if int(getattr(mr, "status_code", 0) or 0) != 200 or not hls_mod.is_master_playlist(getattr(mr, "text", "")):
+                return None
+            variants, _audio = hls_mod.parse_master_playlist(mr.text, manifest_url)
+            seen_buckets: set[int] = set()
+            ordered = sorted(
+                [v for v in variants if int(v.height or 0) > 0],
+                key=lambda v: (int(v.height or 0), int(v.bandwidth or 0)),
+                reverse=True,
+            )
+            for var in ordered:
+                height = int(var.height or 0)
+                bucket = 0
+                for std in (144, 240, 360, 480, 720, 1080, 1440, 2160):
+                    if height >= std:
+                        bucket = std
+                if not bucket or bucket in seen_buckets:
+                    continue
+                seen_buckets.add(bucket)
+                uri = str(getattr(var, "uri", "") or "")
+                if not uri.startswith("http"):
+                    continue
+                measured.append({
+                    "label": f"{bucket}p",
+                    "height": bucket,
+                    "width": int(getattr(var, "width", 0) or 0) or None,
+                    "format_id": "best",
+                    "bitrate_kbps": int(round((int(getattr(var, "bandwidth", 0) or 0)) / 1000)) or None,
+                    "measured": True,
+                    "has_audio": bool(getattr(var, "has_audio", False)),
+                })
+                ladder.append(uri)
+            if not ladder:
+                return None
+            candidates = ladder
+            # The master stays last: the downloader can resolve and merge a
+            # split video/audio plan from it if a variant turns out silent.
+            candidates.append(manifest_url)
 
         video = data.get("video") or {}
         title = video.get("title")
@@ -302,7 +391,7 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
         thumbnail = thumbs.get("1280") or thumbs.get("960") or thumbs.get("640") or thumbs.get("base")
         uploader = ((video.get("owner") or {}).get("name")) or None
 
-        qualities = [{"label": label, "format_id": "best"} for label in (labels or ["best"])]
+        qualities = measured or [{"label": label, "format_id": "best"} for label in (labels or ["best"])]
         return _video_payload(
             url=url,
             media_id=video_id,
@@ -313,8 +402,13 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
             thumbnail=thumbnail,
             qualities=qualities,
             candidates=candidates,
-            engine_profile="vimeo-player-config+progressive-audio",
+            engine_profile=(
+                "vimeo-player-config+hls-master-ladder"
+                if measured
+                else "vimeo-player-config+progressive-audio"
+            ),
         )
+
     except Exception as exc:
         logger.debug("Vimeo config parse failed for %s: %s", url, exc)
         return None

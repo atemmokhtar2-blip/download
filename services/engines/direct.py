@@ -47,7 +47,7 @@ class ThreadsEngine(EmbedFallbackEngine):
 
 
 class VimeoEngine(EmbedFallbackEngine):
-    """Vimeo: player-config JSON resolver (progressive mp4 w/ audio) + yt-dlp fallback."""
+    """Vimeo: player-config JSON resolver, HLS ladder, and an honest DRM verdict."""
     name = "VimeoEnginePro"
     platform_label = "Vimeo"
     domains = ("vimeo.com", "player.vimeo.com")
@@ -55,10 +55,45 @@ class VimeoEngine(EmbedFallbackEngine):
     embed_headers = {"Referer": "https://vimeo.com/"}
     techniques = (
         "player.vimeo.com/{id}/config JSON -> progressive mp4 (with audio)",
-        "adaptive/DASH rendition ranking",
+        "signed HLS master read for a measured ladder (no DRM case)",
+        "DRM detection -> a plain 'protected' answer instead of an empty card",
         "CDN candidate walk with audio verification",
         "yt-dlp fallback",
     )
+
+    async def analyze(self, url: str) -> dict | None:
+        """Never hand the UI an empty Vimeo card.
+
+        Measured 2026-12-12: Vimeo serves no progressive files for current
+        videos and its adaptive HLS is DRM-protected, so a resolved ladder is
+        not downloadable. When the resolver says the video is protected, that
+        verdict must reach the user as its own message.
+        """
+        from services.light_scrapers import resolve_vimeo
+
+        resolved = resolve_vimeo(url)
+        if resolved and resolved.get("error_reason"):
+            resolved.setdefault("qualities", [])
+            resolved.setdefault("album_items", [])
+            return resolved
+        result = await super().analyze(url)
+        if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+            return result
+        return {
+            "platform": "Vimeo",
+            "media_type": "unknown",
+            "url": url,
+            "webpage_url": url,
+            "media_id": "",
+            "requires_login": False,
+            "error_reason": "vimeo_unavailable",
+            "user_message_key": "vimeo_unavailable",
+            "qualities": [],
+            "album_items": [],
+            "image_url": None,
+            "provider_candidates": [{"provider": "vimeo-player-config", "ok": False}],
+            "engine_profile": "vimeo-player-config+hls-ladder+ytdlp",
+        }
 
 
 class DailymotionEngine(EmbedFallbackEngine):
