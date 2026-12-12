@@ -23,10 +23,18 @@ from urllib.parse import quote, urlparse
 
 from utils import tls
 
+# One consistent desktop browser identity for every Instagram request.
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 logger = logging.getLogger(__name__)
 
 _SHORTCODE_RE = re.compile(
     r"(?:instagram\.com|instagr\.am)/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)"
+    # Some apps and share sheets paste the bare shortcode as a path.
+    r"|(?:instagram\.com|instagr\.am)/([A-Za-z0-9_-]{6,15})/?(?:[?#]|$)"
 )
 _IG_APP_ID = "936619743392459"
 _GQL_QUERY_HASHES = (
@@ -35,6 +43,7 @@ _GQL_QUERY_HASHES = (
 )
 _GQL_DOC_IDS = ("10015918", "8845758582119845")
 _PROVIDER_TIMEOUT = 24
+_FALLBACK_TIMEOUT = 7  # session-free fallbacks must not hold the answer
 _CDN_HOST_HINTS = ("cdninstagram", "fbcdn", "instagram", "scontent", "cdninstagram")
 
 
@@ -138,7 +147,9 @@ def extract_shortcode(url: str) -> str | None:
     if not url:
         return None
     m = _SHORTCODE_RE.search(url)
-    return m.group(1) if m else None
+    if not m:
+        return None
+    return m.group(1) or m.group(2)
 
 
 def _normalize_ig_url(url: str) -> str:
@@ -683,6 +694,265 @@ def _from_instaloader(url: str) -> dict | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# Failure reasons (stable strings; handlers/download.py maps them to Arabic)
+# ---------------------------------------------------------------------------
+
+IG_NOT_FOUND = "ig_not_found"
+IG_REMOVED = "ig_removed"
+IG_PRIVATE = "ig_private"
+IG_LOGIN_REQUIRED = "ig_login_required"
+IG_RATE_LIMITED = "ig_rate_limited"
+IG_REGION = "ig_region_blocked"
+IG_NETWORK = "ig_network"
+IG_NOT_A_POST = "ig_not_a_post"
+
+IG_REASON_TEXT_KEYS = {
+    IG_NOT_FOUND: "ig_not_found",
+    IG_REMOVED: "ig_removed",
+    IG_PRIVATE: "ig_private",
+    IG_LOGIN_REQUIRED: "ig_login_required",
+    IG_RATE_LIMITED: "ig_busy",
+    IG_REGION: "region_blocked",
+    IG_NETWORK: "ig_busy",
+    IG_NOT_A_POST: "ig_not_a_post",
+}
+
+# Instagram's shortcode is base64url of the numeric media id. Knowing that lets
+# us call the media endpoint directly instead of scraping a JS-only page.
+_SHORTCODE_ALPHABET = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+
+def shortcode_to_media_id(shortcode: str) -> str | None:
+    """DHUbY9aSqK5 -> 3590615265383719609 (base64url, big-endian)."""
+    if not shortcode:
+        return None
+    value = 0
+    for char in shortcode:
+        index = _SHORTCODE_ALPHABET.find(char)
+        if index < 0:
+            return None
+        value = value * 64 + index
+    return str(value) if value else None
+
+
+def media_id_to_shortcode(media_id: str) -> str | None:
+    try:
+        value = int(media_id)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    out = []
+    while value:
+        value, rem = divmod(value, 64)
+        out.append(_SHORTCODE_ALPHABET[rem])
+    return "".join(reversed(out))
+
+
+def _app_id() -> str:
+    """Instagram's public web app id; the API rejects requests without it."""
+    return (os.getenv("INSTAGRAM_APP_ID") or "936619743392459").strip()
+
+
+def _api_headers(extra: dict | None = None) -> dict:
+    headers = {
+        "User-Agent": _BROWSER_UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+        "X-IG-App-ID": _app_id(),
+        "X-ASBD-ID": "129477",
+        "X-IG-WWW-Claim": "0",
+        "Referer": "https://www.instagram.com/",
+        "Origin": "https://www.instagram.com",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    cookie = _cookie_header()
+    if cookie:
+        headers["Cookie"] = cookie
+        csrf = ""
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "csrftoken":
+                csrf = value
+                break
+        if csrf:
+            headers["X-CSRFToken"] = csrf
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _has_session() -> bool:
+    return bool(_cookie_header())
+
+
+def _item_to_result(item: dict, url: str, shortcode: str, source: str) -> dict | None:
+    """Normalise one /api/v1/media/... item, carousels included."""
+    if not isinstance(item, dict):
+        return None
+    if item.get("media_type") == 8 or item.get("carousel_media"):
+        children = item.get("carousel_media") or []
+        album: list = []
+        for child in children:
+            if not isinstance(child, dict):
+                continue
+            video = _node_video_url(child)
+            image = _node_image_url(child)
+            if video:
+                album.append({"url": video, "thumbnail": image or "", "type": "video",
+                              "id": str(child.get("pk") or child.get("id") or "")})
+            elif image:
+                album.append({"url": image, "thumbnail": image, "type": "image",
+                              "id": str(child.get("pk") or child.get("id") or "")})
+        if not album:
+            return None
+        caption = ""
+        cap = item.get("caption")
+        if isinstance(cap, dict):
+            caption = cap.get("text") or ""
+        elif isinstance(cap, str):
+            caption = cap
+        user = item.get("user") or {}
+        return {
+            "platform": "Instagram",
+            "media_type": "album",
+            "title": (caption or "Instagram album")[:200],
+            "uploader": user.get("username") or user.get("full_name") or "Instagram User",
+            "album_items": album,
+            "image_url": next((a["url"] for a in album if a["type"] == "image"), None),
+            "thumbnail": album[0].get("thumbnail") or album[0]["url"],
+            "url": url,
+            "webpage_url": url,
+            "source": source,
+            "shortcode": shortcode,
+            "requires_login": False,
+        }
+    return _node_to_result(item, url, shortcode, source)
+
+
+def _from_media_info(shortcode: str, url: str) -> dict | None:
+    """Direct media endpoint using the numeric id we can derive from the code."""
+    media_id = shortcode_to_media_id(shortcode)
+    if not media_id:
+        return None
+    for host in ("https://www.instagram.com", "https://i.instagram.com"):
+        api = f"{host}/api/v1/media/{media_id}/info/"
+        resp = _http_get(api, headers=_api_headers(), timeout=12)
+        if resp is None:
+            continue
+        status = getattr(resp, "status_code", 0)
+        body = getattr(resp, "text", "") or ""
+        if status == 429:
+            _note_ig_failure(url, "rate limit 429")
+            continue
+        if status in (401, 403) or '"require_login":true' in body:
+            _note_ig_failure(url, "require_login")
+            continue
+        if status != 200 or not body.strip().startswith("{"):
+            continue
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+        for item in (data.get("items") or []):
+            result = _item_to_result(item, url, shortcode, "media_info")
+            if result and (result.get("play_url") or result.get("image_url") or result.get("album_items")):
+                return result
+    return None
+
+
+def _from_resolver(url: str) -> dict | None:
+    """Optional third-party resolver, like tikwm is for TikTok.
+
+    Configured with INSTAGRAM_RESOLVER_URL: POST {"url": "<post url>"} and it
+    answers JSON with play_url / image_url / album_items (or items[]). Inert
+    when unset, so the engine never depends on it.
+    """
+    endpoint = (os.getenv("INSTAGRAM_RESOLVER_URL") or "").strip()
+    if not endpoint:
+        return None
+    try:
+        import requests
+
+        resp = requests.post(endpoint, json={"url": url}, timeout=12)
+        if getattr(resp, "status_code", 0) != 200:
+            _note_ig_failure(url, f"resolver status {getattr(resp, 'status_code', '?')}")
+            return None
+        data = resp.json()
+    except Exception as exc:
+        _note_ig_failure(url, f"resolver error {exc}")
+        return None
+    if isinstance(data, list):
+        data = {"album_items": data}
+    if not isinstance(data, dict):
+        return None
+    play = data.get("play_url") or data.get("video_url") or ""
+    image = data.get("image_url") or data.get("display_url") or ""
+    album = data.get("album_items") or data.get("images") or []
+    items: list = []
+    for entry in album:
+        if isinstance(entry, str):
+            items.append({"url": entry, "type": "image", "thumbnail": entry})
+        elif isinstance(entry, dict) and entry.get("url"):
+            items.append({
+                "url": entry["url"],
+                "type": entry.get("type") or "image",
+                "thumbnail": entry.get("thumbnail") or entry["url"],
+            })
+    if not (play or image or items):
+        return None
+    return {
+        "platform": "Instagram",
+        "media_type": "album" if len(items) > 1 else ("video" if play else "image"),
+        "title": (data.get("title") or data.get("caption") or "Instagram media")[:200],
+        "uploader": data.get("uploader") or data.get("username") or "Instagram User",
+        "play_url": play or None,
+        "image_url": image or None,
+        "album_items": items,
+        "thumbnail": data.get("thumbnail") or image or (items[0]["thumbnail"] if items else ""),
+        "url": url,
+        "webpage_url": url,
+        "source": "resolver",
+    }
+
+
+_ig_notes: dict = {}
+
+
+def _note_ig_failure(url: str, message: str) -> None:
+    if not message:
+        return
+    bucket = _ig_notes.setdefault(url, [])
+    if len(bucket) < 12:
+        bucket.append(str(message)[:200])
+
+
+def classify_ig_failure(messages: list, url: str = "") -> str:
+    blob = " ".join(str(m).lower() for m in messages if m)
+    if "rate limit" in blob or "429" in blob or "too many" in blob:
+        return IG_RATE_LIMITED
+    if "require_login" in blob or "login" in blob or "401" in blob or "checkpoint" in blob:
+        return IG_LOGIN_REQUIRED
+    if "private" in blob:
+        return IG_PRIVATE
+    if "not found" in blob or "404" in blob or "does not exist" in blob:
+        return IG_NOT_FOUND
+    if "removed" in blob or "unavailable" in blob or "gone" in blob:
+        return IG_REMOVED
+    if "country" in blob or "region" in blob or "geo" in blob:
+        return IG_REGION
+    if "timeout" in blob or "connection" in blob or "dns" in blob:
+        return IG_NETWORK
+    if not extract_shortcode(url or ""):
+        return IG_NOT_A_POST
+    return IG_LOGIN_REQUIRED if not _has_session() else IG_NETWORK
+
+
 def scrape_instagram(url: str) -> dict | None:
     """Instagram Pro resolver: race web GraphQL/embed/gallery-dl/instaloader and keep best CDN-valid result."""
     if not url or ("instagram." not in url and "instagr.am" not in url):
@@ -693,48 +963,72 @@ def scrape_instagram(url: str) -> dict | None:
         logger.warning("IG: cannot parse shortcode from %s", url)
         return None
 
-    providers = [
+    # Session first, resolver second. With a session the account-backed
+    # endpoints are the reliable path; without one they can only 401, so they
+    # are skipped and the session-free fallbacks (embed, gallery-dl,
+    # instaloader, resolver) do the work.
+    session_tier = [
+        ("media_info", lambda: _from_media_info(shortcode, url)),
         ("graphql", lambda: _from_graphql(shortcode, url)),
         ("public_api", lambda: _from_public_api(shortcode, url)),
+    ]
+    fallback_tier = [
         ("embed", lambda: _from_embed(shortcode, url)),
         ("gallery_dl", lambda: _from_gallery_dl(url)),
         ("instaloader", lambda: _from_instaloader(url)),
+        ("resolver", lambda: _from_resolver(url)),
     ]
     results: list[dict] = []
     failures: list[str] = []
+    has_session = _has_session()
+    if not has_session:
+        failures.append("no_session: session endpoints skipped")
 
-    def _run(name: str, fn):
-        try:
-            return name, fn()
-        except Exception as exc:
-            return name, {"_error": str(exc)}
+    def _run_tier(providers: list, budget: float = _PROVIDER_TIMEOUT) -> list[dict]:
+        found: list[dict] = []
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(_run, name, fn): name for name, fn in providers}
+        def _run(name: str, fn):
+            try:
+                return name, fn()
+            except Exception as exc:
+                return name, {"_error": str(exc)}
+
+        pool = ThreadPoolExecutor(max_workers=4)
         try:
-            for fut in as_completed(futures, timeout=_PROVIDER_TIMEOUT):
-                name = futures[fut]
-                try:
-                    provider_name, result = fut.result()
-                except Exception as exc:
-                    failures.append(f"{name}: {exc}")
-                    continue
-                if not result:
-                    failures.append(f"{provider_name}: empty")
-                    continue
-                if result.get("_error"):
-                    failures.append(f"{provider_name}: {result.get('_error')}")
-                    continue
-                if result.get("image_url") or result.get("play_url") or result.get("album_items"):
-                    result.setdefault("source", provider_name)
-                    result["provider_score"] = _score_result(result)
-                    results.append(result)
-                    logger.info(
-                        "Instagram provider=%s type=%s score=%s",
-                        provider_name, result.get("media_type"), result.get("provider_score"),
-                    )
-        except TimeoutError:
-            failures.append("resolver_timeout")
+            futures = {pool.submit(_run, name, fn): name for name, fn in providers}
+            try:
+                for fut in as_completed(futures, timeout=budget):
+                    name = futures[fut]
+                    try:
+                        provider_name, result = fut.result()
+                    except Exception as exc:
+                        failures.append(f"{name}: {exc}")
+                        continue
+                    if not result:
+                        failures.append(f"{provider_name}: empty")
+                        continue
+                    if result.get("_error"):
+                        failures.append(f"{provider_name}: {result.get('_error')}")
+                        continue
+                    if result.get("image_url") or result.get("play_url") or result.get("album_items"):
+                        result.setdefault("source", provider_name)
+                        result["provider_score"] = _score_result(result)
+                        found.append(result)
+                        logger.info(
+                            "Instagram provider=%s type=%s score=%s",
+                            provider_name, result.get("media_type"), result.get("provider_score"),
+                        )
+            except TimeoutError:
+                failures.append("resolver_timeout")
+        finally:
+            # Never join a hung provider: the answer is whatever we already have.
+            pool.shutdown(wait=False)
+        return found
+
+    if has_session:
+        results = _run_tier(session_tier)
+    if not results:
+        results.extend(_run_tier(fallback_tier, budget=_FALLBACK_TIMEOUT))
 
     if results:
         # Prefer an extracted playable video over a poster-only image result.
@@ -760,6 +1054,7 @@ def scrape_instagram(url: str) -> dict | None:
             "Instagram Pro selected source=%s type=%s score=%s candidates=%s",
             best.get("source"), best.get("media_type"), best.get("provider_score"), len(results),
         )
+        _ig_notes.pop(url, None)
         return best
 
     # One cheap final page check gives the admin a better diagnosis in logs.
@@ -785,8 +1080,24 @@ def scrape_instagram(url: str) -> dict | None:
     except Exception:
         pass
 
+    notes = _ig_notes.pop(url, [])
+    reason = classify_ig_failure(notes + failures, url)
     logger.warning(
-        "Instagram Pro extract failed for %s (set INSTAGRAM_SESSIONID or cookies.txt). failures=%s",
-        url, failures[:6],
+        "Instagram Pro extract failed for %s reason=%s (set INSTAGRAM_SESSIONID or cookies.txt). failures=%s",
+        url, reason, (notes + failures)[:6],
     )
-    return None
+    # Never a bare None for a real post: the bot can then say something true.
+    return {
+        "platform": "Instagram",
+        "media_type": "unavailable",
+        "title": "Instagram media is not reachable",
+        "uploader": "Instagram User",
+        "url": url,
+        "webpage_url": url,
+        "requires_login": reason == IG_LOGIN_REQUIRED,
+        "source": "failed",
+        "downloadable": False,
+        "error_reason": reason,
+        "user_message_key": IG_REASON_TEXT_KEYS.get(reason, "ig_busy"),
+        "diagnostic": reason,
+    }

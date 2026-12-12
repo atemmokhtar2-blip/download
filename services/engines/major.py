@@ -260,7 +260,9 @@ class InstagramEngine(PlatformEngine):
                 ig.setdefault("platform", "Instagram")
                 ig["engine_profile"] = "graphql+embed+gallery-dl+instaloader+cdn-probe"
                 return self._tag(ig)
-            if ig and ig.get("requires_login"):
+            if ig and (ig.get("requires_login") or ig.get("error_reason")):
+                # A classified reason beats a generic "analysis failed".
+                ig.setdefault("platform", "Instagram")
                 return self._tag(ig)
         except Exception as exc:
             error_logger.error("InstagramEnginePro scraper analyze failed: %s", exc)
