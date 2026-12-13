@@ -188,7 +188,7 @@ async def download_preflight():
 @router.get("/download")
 async def download(
     url: str = Query(..., max_length=2048),
-    format_id: str = Query("best", max_length=120),
+    format_id: str = Query("best", max_length=600),
     label: str = Query("best", max_length=40),
     kind: str = Query("video", pattern="^(video|audio)$"),
 ):
