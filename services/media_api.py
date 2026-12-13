@@ -1,4 +1,4 @@
-"""Public HTTP API for the landing site at kj7bot.pages.dev.
+"""Public HTTP API for the landing site.
 
 Two endpoints only:
   POST /api/analyze   -> the measured quality ladder for a link
@@ -14,12 +14,13 @@ import asyncio
 import os
 import re
 import time
+from collections import defaultdict, deque
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, FileResponse
 
-from config.settings import MAX_FILE_SIZE_MB, TEMP_DIR
+from config.settings import MAX_FILE_SIZE_MB
 from services.engines import registered_engines
 from services.engines.base import PlatformEngine, first_match
 
@@ -33,13 +34,42 @@ ALLOWED_ORIGINS = {
     "http://127.0.0.1:8080",
 }
 
+# per-IP budgets: generous for a person, closed for a loop
+LIMITS = {"analyze": (20, 60.0), "download": (10, 60.0)}
+_hits: dict[tuple[str, str], deque] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    real = request.headers.get("cf-connecting-ip")
+    if real:
+        return real.strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _allow(bucket: str, ip: str) -> bool:
+    limit, window = LIMITS[bucket]
+    q = _hits[(bucket, ip)]
+    now = time.time()
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+
 FAIL = {
     "bad_url": ("لينك مش صالح", "الصق لينك كامل من منصة معروفة."),
     "unsupported": ("المنصة مش مدعومة", "اللينك ده مش من منصة البوت بيشتغل عليها."),
     "private": ("المحتوى مش متاح", "الفيديو ده خاص أو محذوف، أو محتاج تسجيل دخول."),
     "region": ("مقفول في المنطقة", "المنصة بتمنع الوصول من هنا."),
+    "blocked": ("المنصة رفضت الوصول", "المنصة مش بتسمح بالسيرفر ده دلوقتي. جرّب تاني بعد شوية."),
     "too_large": ("الفايل أكبر من الحد", "الحد الأقصى للفايل {mb} ميجا."),
     "timeout": ("المنصة اتأخرت", "المنصة مجاوبتش في الوقت المسموح، جرّب تاني."),
+    "rate_limited": ("طلبات كتير في وقت قصير", "استنى دقيقة وجرّب تاني."),
     "engine": ("التحليل فشل", "السيرفر مقدرش يقرأ اللينك ده دلوقتي."),
 }
 
@@ -54,14 +84,13 @@ def _fail(code: str, status: int = 200, **fmt) -> JSONResponse:
     )
 
 
-def _origin_allowed(origin: str | None) -> str:
-    return origin if origin in ALLOWED_ORIGINS else "https://kj7bot.pages.dev"
-
-
 def _cors(resp, origin: str | None):
-    resp.headers["Access-Control-Allow-Origin"] = _origin_allowed(origin)
+    resp.headers["Access-Control-Allow-Origin"] = (
+        origin if origin in ALLOWED_ORIGINS else "https://kj7bot.pages.dev"
+    )
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "content-type"
+    resp.headers["Access-Control-Expose-Headers"] = "content-disposition"
     resp.headers["Vary"] = "Origin"
     return resp
 
@@ -93,7 +122,7 @@ def _reason_code(exc: BaseException) -> str:
     return "engine"
 
 
-def _ladder(info: dict) -> list[dict]:
+def _ladder(info: dict, engine: PlatformEngine) -> list[dict]:
     """Map engine qualities to the site's rows, best first, no invented sizes."""
     rows = []
     for item in info.get("qualities") or []:
@@ -105,9 +134,38 @@ def _ladder(info: dict) -> list[dict]:
             {
                 "label": item.get("label") or "best",
                 "format_id": item.get("format_id") or "best",
-                "ext": item.get("ext") or ("mp3" if info.get("media_type") == "audio" else "mp4"),
+                "ext": item.get("ext") or "mp4",
                 "size": size or None,
                 "measured": bool(item.get("filesize") or item.get("bitrate_kbps")),
+                "kind": "video",
+            }
+        )
+
+    if not rows and (info.get("play_url") or info.get("album_items")):
+        rows = [
+            {
+                "label": "best",
+                "format_id": "best",
+                "ext": "mp4",
+                "size": None,
+                "measured": False,
+                "kind": "video",
+            }
+        ]
+
+    # Audio-only row: offered only where the engine really can pull audio and
+    # the link actually carries some. Never a dead row.
+    caps = getattr(engine, "capabilities", frozenset())
+    media_type = (info.get("media_type") or "video").lower()
+    if rows and media_type == "video" and ("audio" in caps or info.get("music_url")):
+        rows.append(
+            {
+                "label": "صوت",
+                "format_id": "audio",
+                "ext": "mp3",
+                "size": None,
+                "measured": False,
+                "kind": "audio",
             }
         )
     return rows
@@ -119,8 +177,11 @@ async def analyze_preflight():
 
 
 @router.post("/analyze")
-async def analyze(payload: dict):
-    origin = None
+async def analyze(payload: dict, request: Request):
+    origin = request.headers.get("origin")
+    if not _allow("analyze", _client_ip(request)):
+        return _cors(_fail("rate_limited", 429), origin)
+
     url = _clean_url((payload or {}).get("url", ""))
     if not url:
         return _cors(_fail("bad_url", 400), origin)
@@ -149,9 +210,8 @@ async def analyze(payload: dict):
                 content={
                     "ok": False,
                     "code": "blocked",
-                    "label": "المنصة رفضت الوصول",
-                    "message": info.get("user_message")
-                    or "المنصة مش بتسمح بالسيرفر ده دلوقتي. جرّب تاني بعد شوية.",
+                    "label": FAIL["blocked"][0],
+                    "message": info.get("user_message") or FAIL["blocked"][1],
                     "engine": info.get("engine") or engine.name,
                     "reason": info.get("error_reason"),
                 },
@@ -170,11 +230,7 @@ async def analyze(payload: dict):
         "media_type": info.get("media_type") or "video",
         "thumbnail": info.get("thumbnail"),
         "downloadable": info.get("downloadable", True),
-        "qualities": _ladder(info) or (
-            [{"label": "best", "format_id": "best", "ext": "mp4", "size": None, "measured": False}]
-            if (info.get("play_url") or info.get("album_items"))
-            else []
-        ),
+        "qualities": _ladder(info, engine),
         "elapsed_ms": int((time.time() - started) * 1000),
     }
     return _cors(JSONResponse(content=body), origin)
@@ -187,11 +243,15 @@ async def download_preflight():
 
 @router.get("/download")
 async def download(
+    request: Request,
     url: str = Query(..., max_length=2048),
     format_id: str = Query("best", max_length=600),
     label: str = Query("best", max_length=40),
     kind: str = Query("video", pattern="^(video|audio)$"),
 ):
+    if not _allow("download", _client_ip(request)):
+        return _cors(_fail("rate_limited", 429), None)
+
     clean = _clean_url(url)
     if not clean:
         return _cors(_fail("bad_url", 400), None)
@@ -230,5 +290,8 @@ async def download(
         path,
         media_type="application/octet-stream",
         filename=filename,
-        headers={"Access-Control-Allow-Origin": "https://kj7bot.pages.dev"},
+        headers={
+            "Access-Control-Allow-Origin": "https://kj7bot.pages.dev",
+            "Access-Control-Expose-Headers": "content-disposition",
+        },
     )
