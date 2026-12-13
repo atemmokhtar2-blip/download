@@ -116,6 +116,130 @@ MAX_RETRIES = 3
 CACHE_TTL = 900               # seconds a resolved payload stays usable
 CACHE_MAX = 256
 
+# ---------------------------------------------------------------------------
+# Refused-IP handling
+# ---------------------------------------------------------------------------
+# TikTok answers a flagged datacenter IP (Railway's egress among them) with a
+# wall on every one of its own hosts, while its CDN keeps serving the signed
+# stream urls. Two things follow:
+#   * a wall we have just seen is remembered, so the next link does not repeat
+#     the same handful of doomed requests to TikTok (that burst is what gets an
+#     IP flagged in the first place);
+#   * the post page is still reachable through a relay that fetches it from a
+#     different IP, so the same parser runs on the same HTML and the resolve
+#     succeeds where the direct fetch is refused.
+WALL_COOLDOWN = 600           # seconds a seen wall is trusted
+WALL_MARKERS = (
+    "ip address is blocked",
+    "blocked from accessing",
+    "verify you are human",
+    "verify to continue",
+    "captcha",
+    "unusual traffic",
+)
+RELAY_WAIT = 1.5              # seconds the relay waits for the direct path
+RELAY_BASE = "https://www-tiktok-com.translate.goog"
+RELAY_QUERY = "_x_tr_sl=auto&_x_tr_tl=ar&_x_tr_hl=en&_x_tr_pto=wapp"
+RELAY_ENABLED = os.environ.get("TIKTOK_RELAY", "1").strip().lower() not in ("0", "false", "off", "no")
+# Optional escape hatch for a refused IP: set TIKTOK_PROXY to an http(s)/socks
+# proxy and every request to TikTok's own hosts goes through it. Unset (the
+# default) changes nothing.
+TIKTOK_PROXY = (os.environ.get("TIKTOK_PROXY") or "").strip()
+
+_wall_lock = threading.Lock()
+_wall_until = 0.0
+_wall_note = ""
+
+# Per-URL signal: the direct path answered with a real stream, so the relay is
+# not needed for this link. Kept per URL so concurrent resolves never suppress
+# each other's fallback.
+_direct_events: dict = {}
+_direct_lock = threading.Lock()
+
+
+def _direct_event(url: str) -> threading.Event:
+    with _direct_lock:
+        ev = _direct_events.get(url)
+        if ev is None:
+            ev = threading.Event()
+            _direct_events[url] = ev
+        return ev
+
+
+def _forget_direct_event(url: str) -> None:
+    with _direct_lock:
+        _direct_events.pop(url, None)
+
+
+def _host_is_tiktok(url: str) -> bool:
+    """True for TikTok's own web and mobile-API hosts.
+
+    Media CDNs live under the same domain (v16-webapp-prime.us.tiktok.com,
+    ...tiktokcdn-us.com) and answer 403 for an expired signed url; those are
+    not the wall this module cares about, so they are excluded.
+    """
+    host = (urlparse(url).netloc or "").lower().split(":")[0]
+    return host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com")
+
+
+def note_wall(detail: str = "") -> None:
+    """Remember that TikTok's own hosts are refusing this IP right now."""
+    global _wall_until, _wall_note
+    with _wall_lock:
+        _wall_until = time.monotonic() + WALL_COOLDOWN
+        _wall_note = (detail or "")[:200]
+
+
+def wall_active() -> bool:
+    with _wall_lock:
+        return time.monotonic() < _wall_until
+
+
+def wall_note() -> str:
+    with _wall_lock:
+        return _wall_note
+
+
+def clear_wall() -> None:
+    """A direct fetch worked again, so the remembered wall is stale."""
+    global _wall_until, _wall_note
+    with _wall_lock:
+        _wall_until = 0.0
+        _wall_note = ""
+
+
+def _looks_walled(status: int, body: str) -> bool:
+    """A refused IP, not an ordinary rate limit: 429 is rate limiting and the
+    engine already reports it as such, so it never opens the wall."""
+    low = (body or "")[:4096].lower()
+    if any(marker in low for marker in WALL_MARKERS):
+        return True
+    return status == 403
+
+
+def relay_url(url: str) -> Optional[str]:
+    """The same post page, fetched through a relay that is not on this IP.
+
+    Google's translate proxy fetches the page from its own infrastructure and
+    returns the untouched HTML (the rehydration JSON keeps its real stream
+    urls), so the ordinary page parser reads it unchanged.
+    """
+    if not RELAY_ENABLED or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None
+    host = (parsed.netloc or "").lower()
+    if host not in ("www.tiktok.com", "tiktok.com", "m.tiktok.com"):
+        return None
+    path = parsed.path or "/"
+    if not re.match(r"^/@[^/]+/(video|photo)/\d+", path):
+        return None
+    query = parsed.query
+    joiner = "&" if query else ""
+    return f"{RELAY_BASE}{path}?{query}{joiner}{RELAY_QUERY}"
+
 # Failure reasons. Stable strings: handlers/download.py maps them to text.
 R_NOT_FOUND = "tiktok_not_found"
 R_REMOVED = "tiktok_removed"
@@ -195,6 +319,72 @@ def _session(ua: str = DESKTOP_UA) -> requests.Session:
     return s
 
 
+_cookie_lock = threading.Lock()
+_cookie_jar: dict = {}
+_cookie_at = 0.0
+COOKIE_TTL = 900              # how long the page's cookies stay usable
+
+
+def _remember_cookies(response) -> None:
+    """Keep the cookies a TikTok web response set.
+
+    The stream urls TikTok puts in a post page (v16-webapp-prime.us.tiktok.com
+    and friends) are refused with Akamai "Access Denied" unless the request
+    carries the `tt_chain_token` cookie the page itself set. The page is
+    fetched with one session and the media with another, so without this the
+    resolved stream is a dead link even from a perfectly healthy IP.
+    """
+    global _cookie_at
+    try:
+        jar = getattr(response, "cookies", None)
+        if not jar:
+            return
+        try:
+            data = jar.get_dict()
+        except Exception:
+            data = dict(jar)
+        if not isinstance(data, dict):
+            return
+        fresh = {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+        if not fresh:
+            return
+        with _cookie_lock:
+            _cookie_jar.update(fresh)
+            _cookie_at = time.time()
+    except Exception:
+        pass
+
+
+def stream_cookies() -> dict:
+    """The TikTok cookies a media request should carry, or {} when stale."""
+    with _cookie_lock:
+        if not _cookie_jar or (time.time() - _cookie_at) > COOKIE_TTL:
+            return {}
+        return dict(_cookie_jar)
+
+
+def proxy_for(url: str) -> Optional[dict]:
+    """Proxy dict for TikTok's own hosts when TIKTOK_PROXY is configured."""
+    if not TIKTOK_PROXY or not url:
+        return None
+    host = (urlparse(url).netloc or "").lower().split(":")[0]
+    if not (host.endswith("tiktok.com") or host.endswith("tiktokv.com") or host.endswith("tiktokv.us")):
+        return None
+    return {"http": TIKTOK_PROXY, "https": TIKTOK_PROXY}
+
+
+def _is_media_host(url: str) -> bool:
+    """True for TikTok's media CDNs (which want the page cookies), not its web hosts."""
+    host = (urlparse(url).netloc or "").lower().split(":")[0]
+    if not host:
+        return False
+    if host in ("tiktok.com", "www.tiktok.com", "m.tiktok.com"):
+        return False
+    return (host.endswith("tiktokcdn.com") or host.endswith("tiktokcdn-us.com")
+            or host.endswith("tiktokcdn-eu.com") or host.endswith("tiktokv.com")
+            or host.endswith("tiktokv.us") or host.endswith(".tiktok.com"))
+
+
 def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
     """GET with Chrome TLS impersonation, rotating fingerprints on a block.
 
@@ -221,8 +411,11 @@ def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
             used = FINGERPRINTS.index(fp)
             hdrs.update(fingerprint_headers(fp))
         hdrs.setdefault("User-Agent", DESKTOP_UA)
+        cookies = stream_cookies() if _is_media_host(url) else None
+        proxies = proxy_for(url)
         try:
-            r = tls.get(url, headers=hdrs, timeout=timeout, allow_redirects=True, **kwargs)
+            r = tls.get(url, headers=hdrs, timeout=timeout, allow_redirects=True,
+                        cookies=cookies, proxies=proxies, **kwargs)
             if r is not None and getattr(r, "status_code", 0) not in (403, 429):
                 return r
             last = r
@@ -230,7 +423,8 @@ def _safe_get(url: str, **kwargs) -> Optional[requests.Response]:
             pass
         try:
             s = session or _session()
-            r2 = s.get(url, timeout=timeout, allow_redirects=True, headers=hdrs, **kwargs)
+            r2 = s.get(url, timeout=timeout, allow_redirects=True, headers=hdrs,
+                       cookies=cookies, proxies=proxies, **kwargs)
             if r2 is not None and getattr(r2, "status_code", 0) not in (403, 429):
                 return r2
             last = r2 or last
@@ -897,58 +1091,141 @@ def provider_tikwm(url: str) -> Optional[dict]:
 # Provider 2: the public post page itself (works from datacenter IPs)
 # ---------------------------------------------------------------------------
 
+_POST_HTML_PATTERNS = (
+    r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+    r'<script[^>]+id="SIGI_STATE"[^>]*>(.*?)</script>',
+    r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+)
+
+
+def _parse_post_html(html: str, post_id: Optional[str]) -> Optional[dict]:
+    """Pull the aweme item out of a TikTok post page's inline JSON."""
+    items: list = []
+    for pat in _POST_HTML_PATTERNS:
+        for m in re.finditer(pat, html or "", re.DOTALL | re.I):
+            try:
+                blob = json.loads(m.group(1).strip())
+            except Exception:
+                continue
+            _walk_for_item(blob, items)
+    if not items:
+        return None
+    # Prefer the item that matches the requested id.
+    items.sort(key=lambda it: str(it.get("id") or "") != str(post_id or ""))
+    meta = _from_item(items[0])
+    if meta.get("play_url") or meta.get("images"):
+        return meta
+    return None
+
+
+def _page_meta_from_html(html: str, url: str) -> Optional[dict]:
+    """Last resort on a post page: its og: tags (metadata only, no stream)."""
+    title = ""
+    m = re.search(r'property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html or "", re.I)
+    if m:
+        title = m.group(1)
+    thumb = ""
+    m = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html or "", re.I)
+    if m:
+        thumb = m.group(1)
+    if not (title or thumb):
+        return None
+    return {
+        "title": title or "TikTok Video",
+        "uploader": "TikTok User",
+        "handle": "",
+        "duration": 0,
+        "thumbnail": thumb,
+        "play_url": "",
+        "width": 0,
+        "height": 0,
+        "webpage_url": canonical_post_url(url),
+        "source": "page_meta",
+        "platform": "TikTok",
+        "media_type": "video",
+        "images": [],
+    }
+
+
 def provider_page_json(url: str) -> Optional[dict]:
     post_id = extract_video_id(url)
     for ua in USER_AGENTS[:2]:
         r = _safe_get(url, session=_session(ua), timeout=PROVIDER_TIMEOUT)
+        if r is None:
+            continue
+        status = int(getattr(r, "status_code", 0) or 0)
+        _remember_cookies(r)
+        if status != 200:
+            if _looks_walled(status, ""):
+                note_wall(f"post page -> {status}")
+            continue
+        html = r.text or ""
+        meta = _parse_post_html(html, post_id)
+        if meta:
+            # A real item came back from TikTok's own page, so this IP is not
+            # walled; the remembered wall is stale.
+            clear_wall()
+            meta["source"] = "page_json"
+            meta["webpage_url"] = canonical_post_url(r.url or url)
+            return meta
+        if _looks_walled(status, html):
+            note_wall(f"page wall on {url.split('?')[0]}")
+        page_meta = _page_meta_from_html(html, r.url or url)
+        if page_meta:
+            return page_meta
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider 2b: the same post page, fetched through a relay on another IP
+# ---------------------------------------------------------------------------
+
+def provider_page_relay(url: str, wait: Optional[float] = None) -> Optional[dict]:
+    """Fetch the post page from a non-TikTok IP and parse it identically.
+
+    This is the rung that answers when TikTok refuses this server's address:
+    the page is fetched by a relay, so the HTML (and its signed stream urls)
+    arrives unchanged, and the ordinary parser reads it. When the direct path
+    has already answered, the relay stays silent and costs nothing.
+    """
+    target = relay_url(url)
+    if not target:
+        return None
+    if not wall_active():
+        pause = RELAY_WAIT if wait is None else wait
+        if pause and _direct_event(url).wait(pause):
+            return None
+    post_id = extract_video_id(url)
+    for ua in USER_AGENTS[:2]:
+        r = _safe_get(target, session=_session(ua), timeout=PROVIDER_TIMEOUT)
         if r is None or getattr(r, "status_code", 0) != 200:
             continue
         html = r.text or ""
-        items: list = []
-        for pat in (
-            r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
-            r'<script[^>]+id="SIGI_STATE"[^>]*>(.*?)</script>',
-            r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
-        ):
-            for m in re.finditer(pat, html, re.DOTALL | re.I):
-                try:
-                    blob = json.loads(m.group(1).strip())
-                except Exception:
-                    continue
-                _walk_for_item(blob, items)
-        if items:
-            # Prefer the item that matches the requested id.
-            items.sort(key=lambda it: str(it.get("id") or "") != str(post_id or ""))
-            meta = _from_item(items[0])
-            if meta.get("play_url") or meta.get("images"):
-                meta["source"] = "page_json"
-                meta["webpage_url"] = canonical_post_url(r.url or url)
-                return meta
-        title = ""
-        m = re.search(r'property=["\']og:title["\'][^>]+content=["\']([^"\']+)', html, re.I)
-        if m:
-            title = m.group(1)
-        thumb = ""
-        m = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)', html, re.I)
-        if m:
-            thumb = m.group(1)
-        if title or thumb:
-            return {
-                "title": title or "TikTok Video",
-                "uploader": "TikTok User",
-                "handle": "",
-                "duration": 0,
-                "thumbnail": thumb,
-                "play_url": "",
-                "width": 0,
-                "height": 0,
-                "webpage_url": canonical_post_url(r.url or url),
-                "source": "page_meta",
-                "platform": "TikTok",
-                "media_type": "video",
-                "images": [],
-            }
+        meta = _parse_post_html(html, post_id)
+        if not meta:
+            continue
+        play = str(meta.get("play_url") or "")
+        if play:
+            # The stream url was minted for the relay's address; TikTok's media
+            # CDN refuses it from ours. Say so now instead of promising a
+            # download that cannot happen - the ladder keeps looking, and the
+            # external APIs (whose urls are not address-bound) can deliver.
+            ok, _size, _ctype = _probe_media_url(play)
+            if not ok:
+                logger.info("TikTok relay stream not fetchable from this IP; keeping metadata only")
+                meta["play_url"] = ""
+                meta["alternate_play_urls"] = []
+                meta["relay_stream_unusable"] = True
+        meta["source"] = "page_relay"
+        meta["webpage_url"] = canonical_post_url(url)
+        # Deliberately not clear_wall(): a relayed page says nothing about
+        # whether TikTok will talk to this address again.
+        logger.info("TikTok relay answered for %s", url.split("?")[0])
+        return meta
+    _note_failure(url, "relay returned no post")
     return None
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1316,8 @@ def provider_ytdlp(url: str) -> Optional[dict]:
         except Exception as e:
             logger.debug("provider_ytdlp: %s", e)
             _note_failure(url, str(e))
+            if _looks_walled(0, str(e)):
+                note_wall(f"yt-dlp: {str(e)[:120]}")
             continue
     return None
 
@@ -1223,6 +1502,17 @@ PROVIDERS: list = [
     ("page_json", provider_page_json),
     ("tikwm", provider_tikwm),
     ("oembed", provider_oembed),
+    # Rides along in the same race but only spends a request when the direct
+    # path is slow or refused (it waits RELAY_WAIT for a direct answer first).
+    ("page_relay", provider_page_relay),
+]
+
+# When TikTok's own hosts are refusing this IP, talking to them again only
+# wastes the budget and feeds the block. The relay plus the external APIs are
+# the whole ladder in that state.
+BLOCKED_PROVIDERS: list = [
+    ("page_relay", provider_page_relay),
+    ("tikwm", provider_tikwm),
 ]
 # Only consulted when the fast ladder finds nothing at all.
 SECONDARY_PROVIDERS: list = [
@@ -1370,6 +1660,8 @@ def _run_ladder(providers: list, target: str, budget: int, errors: list) -> list
                 score = _score_result(result)
                 candidates.append((score, name, result))
                 logger.info("TikTok provider=%s score=%s source=%s", name, score, result.get("source"))
+                if result.get("play_url") or result.get("images"):
+                    _direct_event(target).set()
                 if good_since is None and score >= 1500 and (result.get("play_url") or result.get("images")):
                     good_since = time.monotonic()
     finally:
@@ -1464,9 +1756,16 @@ def resolve_tiktok_ex(url: str) -> dict:
     errors: list = []
     target, link_reason = expand_tiktok_url_detail(url)
     if link_reason:
-        payload = {"ok": False, "result": None, "reason": link_reason}
-        _cache_put(url, payload, ttl=120)
-        return dict(payload)
+        # A short link that will not expand is usually expired - but a refused
+        # IP also fails to expand, and then the external resolvers can still
+        # read the short link themselves. Only call it expired when the direct
+        # path was actually answering.
+        if not (link_reason == R_EXPIRED_LINK and wall_active()):
+            payload = {"ok": False, "result": None, "reason": link_reason}
+            _cache_put(url, payload, ttl=120)
+            return dict(payload)
+        logger.info("TikTok short link %s did not expand while walled; trying it as-is", url)
+        target = url
 
     # Optional signed tier: runs beside the ladder, never in front of it. It is
     # checked without waiting, so it cannot slow down a resolve the ladder
@@ -1477,9 +1776,14 @@ def resolve_tiktok_ex(url: str) -> dict:
         signed_pool = ThreadPoolExecutor(max_workers=1)
         signed_future = signed_pool.submit(tiktok_signed.fetch, target, 2.0)
 
-    candidates = _run_ladder(PROVIDERS, target, RESOLVE_DEADLINE, errors)
+    _direct_event(target).clear()
+    ladder = BLOCKED_PROVIDERS if wall_active() else PROVIDERS
+    if wall_active():
+        logger.info("TikTok wall remembered (%s); using relay + external APIs only", wall_note())
+    candidates = _run_ladder(ladder, target, RESOLVE_DEADLINE, errors)
     if not candidates:
         candidates = _run_ladder(SECONDARY_PROVIDERS, target, SECONDARY_TIER_BUDGET, errors)
+    _forget_direct_event(target)
 
     if signed_future is not None:
         try:
@@ -1700,15 +2004,19 @@ def _open_stream(url: str, headers: dict, timeout: int):
     curl_cffi responses are not context managers in every supported version,
     so callers must close them explicitly - never `with response`.
     """
+    cookies = stream_cookies() if _is_media_host(url) else None
+    proxies = proxy_for(url)
     try:
-        r = tls.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+        r = tls.get(url, headers=headers, timeout=timeout, stream=True,
+                    allow_redirects=True, cookies=cookies, proxies=proxies)
         if r is not None:
             return r
     except Exception as exc:
         logger.debug("tls stream failed: %s", exc)
     try:
         s = _session(headers.get("User-Agent") or DESKTOP_UA)
-        return s.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+        return s.get(url, headers=headers, timeout=timeout, stream=True,
+                     allow_redirects=True, cookies=cookies, proxies=proxies)
     except Exception as exc:
         logger.debug("requests stream failed: %s", exc)
         return None
