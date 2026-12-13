@@ -140,6 +140,25 @@ async def analyze(payload: dict):
     if not info:
         return _cors(_fail("unsupported"), origin)
 
+    # The engines hand back a classified wall instead of raising: pass it on
+    # with the bot's own words rather than showing an empty ladder.
+    if info.get("downloadable") is False or info.get("error_reason"):
+        return _cors(
+            JSONResponse(
+                status_code=200,
+                content={
+                    "ok": False,
+                    "code": "blocked",
+                    "label": "المنصة رفضت الوصول",
+                    "message": info.get("user_message")
+                    or "المنصة مش بتسمح بالسيرفر ده دلوقتي. جرّب تاني بعد شوية.",
+                    "engine": info.get("engine") or engine.name,
+                    "reason": info.get("error_reason"),
+                },
+            ),
+            origin,
+        )
+
     body = {
         "ok": True,
         "url": info.get("url") or url,
@@ -150,7 +169,12 @@ async def analyze(payload: dict):
         "engine": info.get("engine") or engine.name,
         "media_type": info.get("media_type") or "video",
         "thumbnail": info.get("thumbnail"),
-        "qualities": _ladder(info),
+        "downloadable": info.get("downloadable", True),
+        "qualities": _ladder(info) or (
+            [{"label": "best", "format_id": "best", "ext": "mp4", "size": None, "measured": False}]
+            if (info.get("play_url") or info.get("album_items"))
+            else []
+        ),
         "elapsed_ms": int((time.time() - started) * 1000),
     }
     return _cors(JSONResponse(content=body), origin)
