@@ -58,6 +58,47 @@ class YouTubeEngine(PlatformEngine):
         from services import downloader
         return await downloader._generic_download_audio(url, progress_callback)
 
+def _pick_tiktok_rendition(renditions: list, quality_label: str) -> str:
+    """Return the CDN url of the rendition the user actually pressed.
+
+    TikTok's ladder is real: 1080x1920, 720x1280 and 576x1024 are three
+    different files on different hosts. ``quality_label`` is one of those labels
+    ("1080p", "720p", "576p") or "best".
+    """
+    rows: list[tuple[int, str]] = []
+    for item in renditions or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url") or item.get("play_url") or ""
+        if not isinstance(url, str) or not url.startswith("http"):
+            continue
+        try:
+            height = int(item.get("height") or 0)
+            width = int(item.get("width") or 0)
+        except (TypeError, ValueError):
+            continue
+        short = min(height, width) if height and width else height
+        rows.append((short, url))
+    if not rows:
+        return ""
+    rows.sort(key=lambda row: row[0], reverse=True)
+    label = (quality_label or "").strip().lower()
+    if label and label != "best":
+        digits = "".join(ch for ch in label if ch.isdigit())
+        if digits:
+            wanted = int(digits)
+            exact = [url for short, url in rows if short == wanted]
+            if exact:
+                return exact[0]
+            # The label is a bucket (1080p for a 1920 short side, etc.): take the
+            # closest rendition at or below it, else the smallest one we have.
+            at_or_below = [(short, url) for short, url in rows if short <= wanted]
+            if at_or_below:
+                return at_or_below[0][1]
+            return rows[-1][1]
+    return rows[0][1]
+
+
 class TikTokEngine(PlatformEngine):
     name = "TikTokEnginePro"
     techniques = (
@@ -150,6 +191,16 @@ class TikTokEngine(PlatformEngine):
             meta = await loop.run_in_executor(get_executor(), scrape_tiktok, url)
             if meta:
                 resolved_page_url = meta.get("webpage_url") or meta.get("url") or url
+                # Honour the quality the user pressed: TikTok publishes a real
+                # 1080/720/576 ladder as three different CDN files, and picking
+                # "576p" used to download the same 1080p file anyway.
+                chosen = _pick_tiktok_rendition(meta.get("renditions") or [], quality_label)
+                if chosen:
+                    direct_candidates.append({
+                        "provider": f"rendition-{quality_label}",
+                        "play_url": chosen,
+                        "score": 10000,
+                    })
                 for item in meta.get("download_candidates") or []:
                     if item.get("play_url"):
                         direct_candidates.append(item)

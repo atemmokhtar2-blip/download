@@ -2235,6 +2235,35 @@ def annotate_media_size(info: dict | None, referer: str | None = None) -> dict |
             target = items[0].get("url") or items[0].get("play_url") or ""
     if not target:
         return info
+    # A platform that hands over real per-rendition URLs (TikTok's 1080/720/576
+    # ladder) gets one probe per rendition, so each button carries its OWN size
+    # instead of the best file's size copied onto every row.
+    per_row: dict[int, int] = {}
+    rows = [q for q in (info.get("qualities") or []) if isinstance(q, dict)]
+    if len(rows) > 1:
+        for index, row in enumerate(rows[:4]):
+            row_url = row.get("play_url") or ""
+            if not isinstance(row_url, str) or not row_url.startswith("http"):
+                per_row = {}
+                break
+            measured_row = measure_media_size(row_url, referer=referer or info.get("url"))
+            if not measured_row:
+                per_row = {}
+                break
+            per_row[index] = measured_row
+    if per_row:
+        try:
+            from utils.helpers import format_size as _fmt
+        except Exception:
+            _fmt = lambda n: f"{int(n) // 1024} KB"
+        for index, measured_row in per_row.items():
+            row = rows[index]
+            row["filesize"] = int(measured_row)
+            row["filesize_text"] = _fmt(int(measured_row))
+            row["measured"] = True
+        info["measured"] = True
+        return info
+
     size = measure_media_size(target, referer=referer or info.get("url"))
     if not size:
         return info

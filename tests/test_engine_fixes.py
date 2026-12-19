@@ -119,3 +119,39 @@ def test_annotate_skips_multi_rendition_resolvers(monkeypatch):
     out = downloader.annotate_media_size(info)
     assert "filesize" not in out
     assert all("filesize" not in q for q in out["qualities"])
+
+
+def test_tiktok_rendition_picker_honours_the_pressed_quality():
+    from services.engines.major import _pick_tiktok_rendition
+
+    renditions = [
+        {"height": 1920, "width": 1080, "url": "https://cdn/1080.mp4"},
+        {"height": 1280, "width": 720, "url": "https://cdn/720.mp4"},
+        {"height": 1024, "width": 576, "url": "https://cdn/576.mp4"},
+    ]
+    assert _pick_tiktok_rendition(renditions, "1080p") == "https://cdn/1080.mp4"
+    assert _pick_tiktok_rendition(renditions, "720p") == "https://cdn/720.mp4"
+    assert _pick_tiktok_rendition(renditions, "576p") == "https://cdn/576.mp4"
+    assert _pick_tiktok_rendition(renditions, "best") == "https://cdn/1080.mp4"
+    # a bucket label with no exact match takes the closest rendition below it
+    assert _pick_tiktok_rendition(renditions, "540p") == "https://cdn/576.mp4"
+
+
+def test_annotate_measures_each_rendition_separately(monkeypatch):
+    sizes = {
+        "https://cdn/1080.mp4": 3_000_000,
+        "https://cdn/720.mp4": 1_500_000,
+        "https://cdn/576.mp4": 800_000,
+    }
+    monkeypatch.setattr(downloader, "measure_media_size", lambda url, **k: sizes.get(url, 0))
+    info = {
+        "play_url": "https://cdn/1080.mp4",
+        "qualities": [
+            {"label": "1080p", "play_url": "https://cdn/1080.mp4"},
+            {"label": "720p", "play_url": "https://cdn/720.mp4"},
+            {"label": "576p", "play_url": "https://cdn/576.mp4"},
+        ],
+    }
+    out = downloader.annotate_media_size(info)
+    got = [(q["label"], q["filesize"]) for q in out["qualities"]]
+    assert got == [("1080p", 3_000_000), ("720p", 1_500_000), ("576p", 800_000)], got
