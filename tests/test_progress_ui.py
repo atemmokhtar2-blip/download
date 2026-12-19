@@ -343,3 +343,42 @@ def test_silent_phases_show_elapsed_seconds() -> None:
     _run(scenario())
     texts = [str(c["args"][0] if c["args"] else c["kwargs"].get("text")) for c in rec.calls]
     assert any("⏱" in t for t in texts), f"no elapsed-time frame: {texts}"
+
+
+# ---- the analyze phase must not look frozen --------------------------------
+def test_analyze_phase_shows_elapsed_seconds(monkeypatch) -> None:
+    """Analysis takes ~8 s on the production path; the status line has to move."""
+    from handlers import download as H
+
+    seen = []
+
+    class _Msg:
+        async def edit_text(self, text, **kwargs):
+            seen.append(text)
+
+    async def _slow_analyze(url):
+        await asyncio.sleep(2.4)
+        return {"downloadable": True}
+
+    monkeypatch.setattr(H, "analyze_url", _slow_analyze)
+    info = _run(H._analyze_with_ticker(_Msg(), "https://example.com/x", "ar"))
+    assert info == {"downloadable": True}
+    assert any("⏱" in text for text in seen), seen
+
+
+def test_analyze_ticker_stops_before_the_result_is_written(monkeypatch) -> None:
+    """No tick may land after the analysis line is replaced by the result."""
+    from handlers import download as H
+
+    seen = []
+
+    class _Msg:
+        async def edit_text(self, text, **kwargs):
+            seen.append(text)
+
+    async def _quick(url):
+        return {"downloadable": True}
+
+    monkeypatch.setattr(H, "analyze_url", _quick)
+    _run(H._analyze_with_ticker(_Msg(), "https://example.com/x", "ar"))
+    assert seen == [], seen

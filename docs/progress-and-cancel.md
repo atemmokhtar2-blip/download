@@ -45,6 +45,9 @@ edits, so the frames at the edges matter more than the middle:
 
 1. **First frame** — the card is replaced the moment the press lands, with the
    phase («جاري تجهيز التنزيل...»), so the user never stares at a dead button.
+   The analysis line («🔎 جاري تحليل الرابط...») carries the same live seconds:
+   it is the longest silent step (a TikTok link takes ~8 s on the production
+   host, a YouTube one ~2.5 s) and it used to sit still for all of it.
 2. **Elapsed ticker** — while a phase has no percentage (analysis, ffmpeg merge,
    upload), the same card is rewritten every 2 s with the real elapsed time
    (`⏱ <b>4s</b>`). Time that passes is shown; nothing is invented.

@@ -138,6 +138,47 @@ def _trace_write(user_id: int, phase: str, text: str, data: dict,
         logger.debug("progress trace write failed", exc_info=True)
 
 
+async def _analyze_with_ticker(status_msg, url, lang):
+    """Analyze the link while the status line keeps showing real seconds.
+
+    Analysis is the longest silent step on the production path (a TikTok link
+    takes ~8 s on Railway, a YouTube one ~2.5 s), and a frozen
+    «🔎 جاري تحليل الرابط...» for that long is what makes the bot feel stuck.
+    The line is rewritten every 2 s with the seconds that really elapsed —
+    never a made-up percentage.
+    """
+    base = t(lang, "analyzing")
+    started = time.monotonic()
+    stop = asyncio.Event()
+
+    async def tick():
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+                return
+            except asyncio.TimeoutError:
+                pass
+            elapsed = int(time.monotonic() - started)
+            if elapsed < 2 or stop.is_set():
+                continue
+            await _quiet_edit(
+                status_msg.edit_text,
+                f"{base}\n⏱ <b>{elapsed}s</b>",
+                parse_mode="HTML",
+            )
+
+    task = asyncio.create_task(tick())
+    try:
+        return await analyze_url(url)
+    finally:
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
 async def _quiet_edit(edit_fn, *args, **kwargs):
     """Best-effort status edit: never raise on benign/transient Telegram errors."""
     try:
@@ -647,7 +688,7 @@ async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, user, 
 
     status_msg = await msg.reply_text(t(lang, "analyzing"), parse_mode="HTML")
     try:
-        info = await analyze_url(url)
+        info = await _analyze_with_ticker(status_msg, url, lang)
     except Exception as exc:
         logger.exception("URL analysis crashed for %s: %s", url[:120], exc)
         _log_clone_failure(context, user.id, url, summarize_error(exc))
