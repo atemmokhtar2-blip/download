@@ -91,7 +91,7 @@ class _Session:
 
 
 def test_drm_video_is_reported_as_protected(monkeypatch):
-    monkeypatch.setattr(ls, "_session", lambda: _Session(CONFIG_DRM))
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Session(CONFIG_DRM).get(url))
     out = ls.resolve_vimeo("https://vimeo.com/76979871")
     assert out["error_reason"] == "vimeo_drm_protected"
     assert out["user_message_key"] == "vimeo_drm_protected"
@@ -99,7 +99,7 @@ def test_drm_video_is_reported_as_protected(monkeypatch):
 
 
 def test_open_video_gets_a_measured_ladder(monkeypatch):
-    monkeypatch.setattr(ls, "_session", lambda: _Session(CONFIG_NO_DRM, MASTER_NO_DRM))
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Session(CONFIG_NO_DRM, MASTER_NO_DRM).get(url))
     out = ls.resolve_vimeo("https://vimeo.com/76979871")
     assert out["engine_profile"] == "vimeo-player-config+hls-master-ladder"
     assert out["qualities"][0]["label"] == "720p"
@@ -110,7 +110,7 @@ def test_open_video_gets_a_measured_ladder(monkeypatch):
 
 
 def test_engine_returns_the_drm_verdict_instead_of_an_empty_card(monkeypatch):
-    monkeypatch.setattr(ls, "_session", lambda: _Session(CONFIG_DRM))
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Session(CONFIG_DRM).get(url))
     result = asyncio.run(VimeoEngine().analyze("https://vimeo.com/76979871"))
     assert result["error_reason"] == "vimeo_drm_protected"
     assert result["media_type"] == "unknown"

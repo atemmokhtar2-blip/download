@@ -641,11 +641,16 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
     video_id = _vimeo_id(url)
     if not video_id:
         return None
-    s = _session()
-    s.headers.update({"Referer": "https://player.vimeo.com/", "Accept": "application/json"})
+    # Browser TLS impersonation: Vimeo answers datacenter IPs with a wall for
+    # a plain python-requests fingerprint, but serves the player config to a
+    # Chrome handshake.
     try:
-        r = s.get(f"https://player.vimeo.com/video/{video_id}/config", timeout=20)
-        if r.status_code != 200:
+        r = _impersonate_get(
+            f"https://player.vimeo.com/video/{video_id}/config",
+            headers={"Referer": "https://vimeo.com/", "Accept": "application/json"},
+            timeout=20,
+        )
+        if int(getattr(r, "status_code", 0) or 0) != 200:
             return None
         data = r.json()
     except Exception as exc:
@@ -688,12 +693,27 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
             # the bot answer with a generic failure.
             drm = ((data.get("request") or {}).get("drm") or {})
             drm_systems = sorted((drm.get("cdms") or {}).keys())
-            hls_probe = str(
-                ((files.get("hls") or {}).get("cdns") or {}).get(
-                    ((files.get("hls") or {}).get("default_cdn") or "")
-                ) or ""
-            )
-            if drm_systems or "/drm/" in hls_probe:
+            _hls_files = files.get("hls") or {}
+            _hls_cdns = _hls_files.get("cdns") or {}
+            _hls_entry = _hls_cdns.get(_hls_files.get("default_cdn") or "") or {}
+            if not isinstance(_hls_entry, dict):
+                _hls_entry = {}
+            hls_probe = str(_hls_entry.get("url") or _hls_entry.get("avc_url") or "")
+            # A listed cdm is NOT proof the video is unwatchable: Vimeo lists
+            # fairplay/playready/widevine for ordinary public videos whose HLS
+            # master still plays. Only a master we cannot read is DRM.
+            master_readable = False
+            if hls_probe.startswith("http"):
+                try:
+                    probe = _impersonate_get(hls_probe, headers={"Accept": "*/*"}, timeout=15)
+                    from services import hls as _hls_mod
+
+                    master_readable = int(getattr(probe, "status_code", 0) or 0) == 200 and _hls_mod.is_master_playlist(
+                        getattr(probe, "text", "") or ""
+                    )
+                except Exception:
+                    master_readable = False
+            if (drm_systems or "/drm/" in hls_probe) and not master_readable:
                 return {
                     "platform": "Vimeo",
                     "media_type": "unknown",
@@ -729,7 +749,9 @@ def resolve_vimeo(url: str) -> dict[str, Any] | None:
             if not manifest_url.startswith("http"):
                 return None
             try:
-                mr = s.get(manifest_url, timeout=20)
+                # Same impersonated transport as the config fetch: the signed
+                # master is served to a Chrome handshake and walled otherwise.
+                mr = _impersonate_get(manifest_url, headers={"Accept": "*/*"}, timeout=20)
             except Exception:
                 return None
             if int(getattr(mr, "status_code", 0) or 0) != 200 or not hls_mod.is_master_playlist(getattr(mr, "text", "")):
@@ -1862,16 +1884,16 @@ def resolve_rumble(url: str) -> dict[str, Any] | None:
     if not video_id:
         return None
 
-    s = _session()
-    s.headers.update({"Accept": "application/json", "Referer": f"https://rumble.com/embed/{video_id}/"})
+    # Browser TLS impersonation is the difference between Cloudflare's
+    # "Just a moment..." challenge and the real JSON: the embedJS endpoint
+    # answers a Chrome handshake with the whole media manifest.
     try:
-        r = s.get(f"https://rumble.com/embedJS/u3/?request=video&ver=2&v={video_id}", timeout=20)
-        if r.status_code != 200:
-            # Measured 2026-12-12: Rumble answers every server-side request with
-            # Cloudflare's "Just a moment..." challenge (HTTP 403), including the
-            # embedJS endpoint and with browser TLS impersonation. There is no
-            # unauthenticated surface left, so report the wall instead of
-            # returning nothing and letting the bot say "analysis failed".
+        r = _impersonate_get(
+            f"https://rumble.com/embedJS/u3/?request=video&ver=2&v={video_id}",
+            headers={"Accept": "application/json", "Referer": f"https://rumble.com/embed/{video_id}/"},
+            timeout=20,
+        )
+        if int(getattr(r, "status_code", 0) or 0) != 200:
             if int(getattr(r, "status_code", 0) or 0) in (403, 429, 503):
                 return _blocked_payload(url, video_id, "Rumble", "rumble_blocked", "rumble-embedjs+cloudflare-challenge")
             return None
@@ -1880,7 +1902,23 @@ def resolve_rumble(url: str) -> dict[str, Any] | None:
         logger.debug("Rumble embedJS fetch failed for %s: %s", url, exc)
         return None
 
-    rows = _collect_mpeg_urls(data)
+    # The manifest carries the HLS playlist (video+audio, one file) and a
+    # timeline mp4 (video-only). Prefer HLS: it is the only rendition that
+    # arrives with its audio, so the delivered file is never silent.
+    rows: list[tuple[int, str]] = []
+    manifest = data.get("u") if isinstance(data, dict) else None
+    if isinstance(manifest, dict):
+        height = 0
+        try:
+            height = int(data.get("h") or 0)
+        except (TypeError, ValueError):
+            height = 0
+        hls_entry = manifest.get("hls") or {}
+        hls_url = str((hls_entry or {}).get("url") or "")
+        if hls_url.startswith("http"):
+            rows.append((height, hls_url))
+    if not rows:
+        rows = _collect_mpeg_urls(data)
     if not rows:
         return None
     rows.sort(key=lambda row: row[0], reverse=True)
@@ -1893,8 +1931,14 @@ def resolve_rumble(url: str) -> dict[str, Any] | None:
 
     title = None
     thumbnail = None
+    if isinstance(data, dict):
+        raw_title = data.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            title = raw_title.strip()
+        if isinstance(data.get("i"), str):
+            thumbnail = data["i"]
     try:
-        rr = s.get(f"https://rumble.com/api/Media/oEmbed.json?url={quote(url, safe='')}", timeout=15)
+        rr = _session().get(f"https://rumble.com/api/Media/oEmbed.json?url={quote(url, safe='')}", timeout=15)
         if rr.status_code == 200:
             payload = rr.json()
             title = payload.get("title")

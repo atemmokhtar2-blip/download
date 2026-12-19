@@ -45,7 +45,7 @@ class _Session:
 
 
 def test_cloudflare_challenge_is_reported_as_blocked(monkeypatch):
-    monkeypatch.setattr(ls, "_session", lambda: _Session(403))
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Session(403).get(url))
     out = ls.resolve_rumble(RUMBLE_URL)
     assert out["error_reason"] == "rumble_blocked"
     assert out["user_message_key"] == "rumble_blocked"
@@ -53,7 +53,7 @@ def test_cloudflare_challenge_is_reported_as_blocked(monkeypatch):
 
 
 def test_engine_returns_the_blocked_verdict_instead_of_an_empty_card(monkeypatch):
-    monkeypatch.setattr(ls, "_session", lambda: _Session(403))
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Session(403).get(url))
     result = asyncio.run(RumbleEngine().analyze(RUMBLE_URL))
     assert result["error_reason"] == "rumble_blocked"
     assert result["media_type"] == "unknown"
