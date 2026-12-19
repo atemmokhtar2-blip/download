@@ -14,6 +14,7 @@ Design goals (each one maps to a failure found in the v2 engine):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -2022,16 +2023,32 @@ def _open_stream(url: str, headers: dict, timeout: int):
         return None
 
 
-def _stream_to_file(response, path: str) -> Optional[str]:
-    """Write a streamed response to disk with size guard and content sniffing."""
-    from services.downloader import FileTooLargeError
+def _stream_to_file(response, path: str, *, cancel_check=None, progress=None,
+                    loop=None, total: int = 0) -> Optional[str]:
+    """Write a streamed response to disk with size guard and content sniffing.
+
+    ``cancel_check`` (the 🛑 button) is polled on every chunk, so a direct CDN
+    stream stops the moment the user asks instead of running to completion.
+    ``progress``/``loop`` report the REAL bytes, speed and ETA of this stream —
+    the same shape the yt-dlp and generic CDN paths send — so the status card
+    never shows a guessed percentage.
+    """
+    from services.downloader import FileTooLargeError, _rate_metrics
 
     written = 0
     first = True
+    start_ts = time.monotonic()
+    last_report_ts = 0.0
+    try:
+        total = max(0, int(total or 0))
+    except (TypeError, ValueError):
+        total = 0
     with open(path, "wb") as f:
         for chunk in response.iter_content(chunk_size=256 * 1024):
             if not chunk:
                 continue
+            if cancel_check is not None:
+                cancel_check()
             if first:
                 first = False
                 sample = chunk.lstrip()[:16].lower()
@@ -2042,15 +2059,32 @@ def _stream_to_file(response, path: str) -> Optional[str]:
                     except OSError:
                         pass
                     return None
-            written += len(chunk)
-            if written > MAX_FILE_SIZE_BYTES:
+            if written + len(chunk) > MAX_FILE_SIZE_BYTES:
                 f.close()
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-                raise FileTooLargeError(size_bytes=written, limit_bytes=MAX_FILE_SIZE_BYTES)
+                raise FileTooLargeError(size_bytes=written + len(chunk),
+                                        limit_bytes=MAX_FILE_SIZE_BYTES)
             f.write(chunk)
+            written += len(chunk)
+            now = time.monotonic()
+            if progress is not None and loop is not None and (
+                (now - last_report_ts) >= 0.5 or (total and written >= total)
+            ):
+                last_report_ts = now
+                speed, eta = _rate_metrics(written, total, now - start_ts)
+                try:
+                    asyncio.run_coroutine_threadsafe(progress({
+                        "pct": int(written * 100 / total) if total else 0,
+                        "downloaded": written,
+                        "total": total,
+                        "speed": speed,
+                        "eta": eta,
+                    }), loop)
+                except RuntimeError:
+                    pass
     size = os.path.getsize(path) if os.path.exists(path) else 0
     if size > 1000:
         return path
@@ -2061,8 +2095,13 @@ def _stream_to_file(response, path: str) -> Optional[str]:
     return None
 
 
-def _download_stream(url: str, out_path: str, *, suffix: str, content_hint: str = "") -> Optional[str]:
-    """Shared retry loop for TikTok CDN media."""
+def _download_stream(url: str, out_path: str, *, suffix: str, content_hint: str = "",
+                     progress=None, loop=None, cancel_check=None) -> Optional[str]:
+    """Shared retry loop for TikTok CDN media.
+
+    ``progress``/``loop``/``cancel_check`` reach the chunk loop so the status
+    card shows this stream's real bytes and the 🛑 button aborts it mid-flight.
+    """
     from services.downloader import FileTooLargeError
 
     if not url or not str(url).startswith("http"):
@@ -2091,13 +2130,23 @@ def _download_stream(url: str, out_path: str, *, suffix: str, content_hint: str 
             declared = str(response.headers.get("Content-Length") or "")
             if declared.isdigit() and int(declared) > MAX_FILE_SIZE_BYTES:
                 raise FileTooLargeError(size_bytes=int(declared), limit_bytes=MAX_FILE_SIZE_BYTES)
-            result = _stream_to_file(response, path)
+            result = _stream_to_file(
+                response, path,
+                cancel_check=cancel_check, progress=progress, loop=loop,
+                total=int(declared) if declared.isdigit() else 0,
+            )
             if result:
                 return result
             last_error = "empty or non-media body"
         except FileTooLargeError:
             raise
         except Exception as exc:
+            # A 🛑 press is not a transient failure: re-raise it instead of
+            # burning the retry ladder (that delay is what made the button
+            # feel dead — the cancel only landed after every retry finished).
+            from services.downloader import DownloadCancelledError
+            if isinstance(exc, DownloadCancelledError):
+                raise
             last_error = str(exc)
             logger.debug("tiktok stream attempt %s failed: %s", attempt, exc)
         finally:
@@ -2111,14 +2160,18 @@ def _download_stream(url: str, out_path: str, *, suffix: str, content_hint: str 
     return None
 
 
-def download_tiktok_direct(play_url: str, out_path: str) -> Optional[str]:
+def download_tiktok_direct(play_url: str, out_path: str, *, progress=None, loop=None,
+                           cancel_check=None) -> Optional[str]:
     """Stream a TikTok video stream to disk (no-watermark preferred by caller)."""
-    return _download_stream(play_url, out_path, suffix=".mp4", content_hint="video/mp4,video/*,*/*")
+    return _download_stream(play_url, out_path, suffix=".mp4", content_hint="video/mp4,video/*,*/*",
+                            progress=progress, loop=loop, cancel_check=cancel_check)
 
 
-def download_tiktok_audio_direct(music_url: str, out_path: str) -> Optional[str]:
+def download_tiktok_audio_direct(music_url: str, out_path: str, *, progress=None, loop=None,
+                                 cancel_check=None) -> Optional[str]:
     """Stream TikTok's own music/sound file to disk (raw bytes; caller converts)."""
-    return _download_stream(music_url, out_path, suffix=".audio", content_hint="audio/*,*/*")
+    return _download_stream(music_url, out_path, suffix=".audio", content_hint="audio/*,*/*",
+                            progress=progress, loop=loop, cancel_check=cancel_check)
 
 
 def download_tiktok_image(image_url: str, out_path: str) -> Optional[str]:

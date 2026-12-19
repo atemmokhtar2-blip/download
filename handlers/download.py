@@ -107,7 +107,7 @@ async def _finish_success_card(status_message, edit_fn, lang):
 # Telegram rejects edit floods; keep live progress updates at a human-readable
 # cadence while every phase transition stays instant (first edit after the
 # previous one passes unthrottled because the interval has already elapsed).
-_PROGRESS_MIN_INTERVAL = 1.8
+_PROGRESS_MIN_INTERVAL = 1.2
 
 
 def _format_eta(seconds) -> str:
@@ -346,6 +346,34 @@ async def _upload_with_retry(operation):
             raise e
         except TelegramError:
             raise
+
+
+async def _upload_cancellable(operation, user_id, poll: float = 0.4):
+    """Upload to Telegram, but let 🛑 abort the request that is in flight.
+
+    Telegram reports no upload progress, so this phase only ever shows the
+    "uploading" line — but pressing 🛑 there must still do something. The
+    upload runs as its own task; a watcher polls the per-user cancel flag and
+    cancels the request, so a file the user stopped never lands in the chat.
+    A cancel that arrives after the upload already returned changes nothing.
+    """
+    task = asyncio.create_task(_upload_with_retry(operation))
+    try:
+        while True:
+            done, _pending = await asyncio.wait({task}, timeout=poll)
+            if done:
+                return task.result()
+            if is_cancel_requested(user_id):
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise DownloadCancelledError(f"upload cancelled by user {user_id}")
+    finally:
+        if not task.done():
+            task.cancel()
+
 
 async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, user, url: str, msg) -> None:
     """Analyze one URL and present the action card.
@@ -1071,6 +1099,9 @@ async def download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         async with download_slot(timeout=180):
+            # A 🛑 pressed while this job waited for a slot must not start the
+            # download at all.
+            check_cancelled(user.id)
             await _run_download(query, context, info, user, lang, quality_label,
                                 is_audio, is_image, is_album, ui,
                                 audio_bitrate=audio_bitrate, delivery_mode=delivery_mode,
@@ -1198,6 +1229,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
 
             for _item in downloaded:
                 _enforce_user_size(_item.get("path"), settings)
+            check_cancelled(user.id)
 
             await ui.status(
                 t(lang, "album_uploading", count=len(downloaded)),
@@ -1218,7 +1250,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                                     caption=complete_caption,
                                 )
 
-                        sent = await _upload_with_retry(_send_single_photo)
+                        sent = await _upload_cancellable(_send_single_photo, user.id)
                         _safe_store(
                             set_cache,
                             info["url"], quality_label, "image",
@@ -1233,7 +1265,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                                     supports_streaming=True,
                                 )
 
-                        sent = await _upload_with_retry(_send_single_video)
+                        sent = await _upload_cancellable(_send_single_video, user.id)
                         _safe_store(
                             set_cache,
                             info["url"], quality_label, "video",
@@ -1274,7 +1306,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                                 except Exception:
                                     pass
 
-                    sent_msgs = await _upload_with_retry(_send_album_group)
+                    sent_msgs = await _upload_cancellable(_send_album_group, user.id)
                     if sent_msgs:
                         album_entries = []
                         for msg in sent_msgs:
@@ -1303,6 +1335,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
             ui.end_download()
             if not file_path: raise Exception("Download failed")
             _enforce_user_size(file_path, settings)
+            check_cancelled(user.id)
             await ui.status(t(lang, "uploading"), signature="uploading-image")
             safe_title = _safe_upload_name(title)
 
@@ -1313,7 +1346,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                         caption=complete_caption,
                     )
 
-            sent = await _upload_with_retry(_send_photo)
+            sent = await _upload_cancellable(_send_photo, user.id)
             _fid = sent.photo[-1].file_id
             _vault = await _safe_vault(context, sent)
             _safe_store(
@@ -1342,7 +1375,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                         caption=complete_caption,
                     )
 
-            sent = await _upload_with_retry(_send_audio)
+            sent = await _upload_cancellable(_send_audio, user.id)
             _fid = sent.audio.file_id
             _vault = await _safe_vault(context, sent)
             _safe_store(
@@ -1381,6 +1414,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
 
             _enforce_user_size(file_path, settings)
 
+            check_cancelled(user.id)
             if AUTO_SPLIT_LARGE_VIDEOS and os.path.getsize(file_path) > MAX_FILE_SIZE_BYTES:
                 await ui.status(t(lang, "splitting_video"), signature="splitting-video")
                 parts = split_video_parts(file_path, MAX_FILE_SIZE_BYTES)
@@ -1395,6 +1429,8 @@ async def _run_download(query, context, info, user, lang, quality_label,
                 show_brand = complete_caption is not None
                 try:
                     for idx, part_path in enumerate(parts, start=1):
+                        check_cancelled(user.id)
+
                         async def _send_part(p=part_path, i=idx):
                             with open(p, "rb") as f:
                                 part_label = (
@@ -1416,7 +1452,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                                     reply_markup=_basic_clone_promo_markup(context) if i == total else None,
                                 )
 
-                        await _upload_with_retry(_send_part)
+                        await _upload_cancellable(_send_part, user.id)
                 finally:
                     for part in parts:
                         if part and part != file_path and os.path.exists(part):
@@ -1440,7 +1476,7 @@ async def _run_download(query, context, info, user, lang, quality_label,
                             reply_markup=_basic_clone_promo_markup(context),
                         )
 
-                sent = await _upload_with_retry(_send_video)
+                sent = await _upload_cancellable(_send_video, user.id)
                 _fid = sent.video.file_id if sent.video else sent.document.file_id
                 _vault = await _safe_vault(context, sent)
                 _safe_store(

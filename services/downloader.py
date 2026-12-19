@@ -443,10 +443,18 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
 
         # yt-dlp calls the progress hook on EVERY downloaded fragment (dozens
         # per second). Scheduling a coroutine at that rate would flood the event
-        # loop even though the UI only honors one edit every ~1.8s. Cap actual
-        # SCHEDULING to once per second, but let the final event through so the
+        # loop even though the UI only honors one edit every ~1.2s. Cap actual
+        # SCHEDULING to twice a second, so the UI always edits with a number
+        # that is at most half a second old (a stale sample is what makes a
+        # progress bar look wrong), but let the final event through so the
         # "processing" phase can appear.
         last_report = {"ts": 0.0}
+        # yt-dlp downloads ONE stream at a time and reports each one from zero:
+        # a 1080p YouTube pick runs video (0->100%) and then audio (0->100%).
+        # Reporting the raw per-file numbers makes the bar hit 100% and then
+        # fall back to 0% — the exact "the progress is fake" symptom. Roll the
+        # finished streams into the totals so the percentage only ever climbs.
+        agg = {"file": None, "file_total": 0, "done_bytes": 0, "expected_total": 0}
 
         def hook(d):
             _cancel_from_hook()
@@ -454,16 +462,41 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
                 return
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes") or 0
+            fname = d.get("filename") or ""
+            if not agg["expected_total"]:
+                # yt-dlp publishes the size of EVERY stream it is about to
+                # fetch (video + audio) in requested_formats, so the bar can be
+                # scaled to the whole job from the first event instead of
+                # restarting at 0 when the second stream begins.
+                try:
+                    requested = (d.get("info_dict") or {}).get("requested_formats") or []
+                    expected = 0
+                    for fmt in requested:
+                        expected += int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+                    if expected > 0:
+                        agg["expected_total"] = expected
+                except (TypeError, ValueError, AttributeError):
+                    agg["expected_total"] = 0
+            if agg["file"] is None:
+                agg["file"] = fname
+            elif fname != agg["file"]:
+                # A new stream started: the previous one is fully on disk.
+                agg["done_bytes"] += int(agg["file_total"] or 0)
+                agg["file"] = fname
+            agg["file_total"] = total
+            denominator = agg["expected_total"] or (agg["done_bytes"] + int(total or 0))
+            overall_total = int(denominator) if denominator else 0
+            overall_done = int(agg["done_bytes"] + downloaded)
             now = time.monotonic()
-            if (now - last_report["ts"]) < 1.0 and not (total and downloaded >= total):
+            if (now - last_report["ts"]) < 0.5 and not (total and downloaded >= total):
                 return
             last_report["ts"] = now
-            pct = int(downloaded * 100 / total) if total else 0
+            pct = min(100, int(overall_done * 100 / overall_total)) if overall_total else 0
             try:
                 asyncio.run_coroutine_threadsafe(progress({
                     "pct": pct,
-                    "downloaded": downloaded,
-                    "total": total,
+                    "downloaded": overall_done,
+                    "total": overall_total,
                     "speed": d.get("speed") or 0,
                     "eta": d.get("eta") or 0,
                 }), loop)
@@ -762,10 +795,10 @@ def _download_direct_sync(
                 output.write(chunk)
                 downloaded += len(chunk)
                 now = time.monotonic()
-                # Report roughly once a second (and once at the end for known
-                # sizes) instead of scheduling thousands of no-op coroutines.
+                # Report twice a second (and once at the end for known sizes)
+                # instead of scheduling thousands of no-op coroutines.
                 if progress and loop and (
-                    (now - last_report_ts) >= 1.0 or (total and downloaded >= total)
+                    (now - last_report_ts) >= 0.5 or (total and downloaded >= total)
                 ):
                     last_report_ts = now
                     speed, eta = _rate_metrics(downloaded, total, now - start_ts)

@@ -102,7 +102,8 @@ def test_tiktok_engine_walks_past_dead_direct(monkeypatch):
     """TikTok direct no-watermark CDN candidates are walked until one is usable."""
     hits: list[str] = []
 
-    def fake_tk_direct(play_url, out_path):
+    def fake_tk_direct(play_url, out_path, **_kwargs):
+        # the direct stream now also accepts progress / loop / cancel_check
         hits.append(play_url)
         return None if "dead" in play_url else "/tmp/live.mp4"
 

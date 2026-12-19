@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 from typing import Callable
 
 from config.settings import AUDIO_BITRATE, TEMP_DIR
@@ -166,17 +167,22 @@ class TikTokEngine(PlatformEngine):
                 cancel_check()
             seen_direct.add(candidate)
             try:
+                # The CDN stream itself reports real bytes/speed/ETA and polls
+                # the 🛑 flag per chunk — no guessed bar, and cancel works here.
                 path = await loop.run_in_executor(
-                    get_executor(), download_tiktok_direct, candidate, f"{direct_out}-{idx}"
+                    get_executor(),
+                    partial(
+                        download_tiktok_direct, candidate, f"{direct_out}-{idx}",
+                        progress=progress_callback, loop=loop, cancel_check=cancel_check,
+                    ),
                 )
                 if path:
-                    path = await downloader.prepare_video_async(path, source=f"tiktok-direct:{item.get('provider')}")
+                    path = await downloader.prepare_video_async(
+                        path,
+                        source=f"tiktok-direct:{item.get('provider')}",
+                        cancel_check=cancel_check,
+                    )
                     if path:
-                        if progress_callback:
-                            try:
-                                await progress_callback({"pct": 100, "downloaded": 1, "total": 1, "speed": 0, "eta": 0})
-                            except Exception:
-                                pass
                         return downloader._enforce_max_file_size(path)
                 download_logger.info("TikTok direct candidate failed/was silent provider=%s idx=%s", item.get("provider"), idx)
             except downloader.FileTooLargeError:
@@ -217,18 +223,19 @@ class TikTokEngine(PlatformEngine):
             music_url = (meta or {}).get("music_url")
             if music_url:
                 safe_name = sanitize_filename(f"tiktok_audio_{abs(hash(url)) % 100000}")
+                cancel_check = getattr(progress_callback, "cancel_check", None)
                 raw = await loop.run_in_executor(
-                    get_executor(), download_tiktok_audio_direct, music_url,
-                    os.path.join(TEMP_DIR, safe_name),
+                    get_executor(),
+                    partial(
+                        download_tiktok_audio_direct, music_url,
+                        os.path.join(TEMP_DIR, safe_name),
+                        progress=progress_callback, loop=loop, cancel_check=cancel_check,
+                    ),
                 )
                 if raw:
-                    mp3 = await loop.run_in_executor(get_executor(), downloader.extract_audio_mp3, raw)
+                    mp3 = await loop.run_in_executor(
+                        get_executor(), partial(downloader.extract_audio_mp3, raw, "192", cancel_check))
                     if mp3:
-                        if progress_callback:
-                            try:
-                                await progress_callback({"pct": 100, "downloaded": 1, "total": 1, "speed": 0, "eta": 0})
-                            except Exception:
-                                pass
                         return downloader._enforce_max_file_size(mp3)
         except downloader.FileTooLargeError:
             raise
