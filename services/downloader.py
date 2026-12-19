@@ -2179,6 +2179,11 @@ def measure_media_size(url: str, referer: str | None = None, timeout: float = 6.
     """
     if not url:
         return 0
+    # An HLS master answers with the PLAYLIST's own length (a few hundred
+    # bytes), not the video's: measuring it would put "508 B" on the card for a
+    # 200 MB video. No size is the honest answer for a manifest.
+    if ".m3u8" in url.split("?", 1)[0].lower():
+        return 0
     headers = tls.browser_headers(referer=referer) if hasattr(tls, "browser_headers") else {}
     headers = dict(headers or {})
     headers["Range"] = "bytes=0-0"

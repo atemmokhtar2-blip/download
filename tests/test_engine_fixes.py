@@ -93,3 +93,16 @@ def test_ok_flashvars_merge_pulls_the_rendition_ladder():
 
 def test_ok_flashvars_merge_is_safe_without_flashvars():
     assert light_scrapers._ok_merge_flashvars({"playerId": "x"}) == {"playerId": "x"}
+
+
+def test_measure_media_size_never_reports_a_playlist_length(monkeypatch):
+    """An .m3u8 answers with the playlist's own size, not the video's."""
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _Resp({"Content-Length": "508"})
+
+    monkeypatch.setattr(downloader.tls, "get", fake_get)
+    assert downloader.measure_media_size("https://cdn.example/master.m3u8?token=1") == 0
+    assert calls == []   # no request is made at all
