@@ -160,3 +160,19 @@ def test_every_old_dashboard_route_lands_on_the_token_step(monkeypatch):
                  "ref:verify_activation", "ref:unknown"):
         _run(H.referral_callback(_update(_Query(data)), _context()))
     assert seen == [True] * 15
+
+
+def test_consumed_reward_without_an_instance_is_refused(monkeypatch):
+    """Owner hard-deleted the clone: the reward stays consumed with no
+    instance pointer, so the entry must not arm a capture that dead-ends."""
+    import handlers.referral as H
+
+    monkeypatch.setattr(H.referral, "get_instance_by_owner", lambda uid: None)
+    monkeypatch.setattr(H.referral, "claim_reward", lambda uid, **k: (True, "claimed"))
+
+    q = _Query()
+    context = _context()
+    _run(H.referral_page(_update(q), context, edit=True))
+
+    assert "مش متاح" in q.edits[0]["text"]
+    assert context.user_data.get("awaiting_token") is None

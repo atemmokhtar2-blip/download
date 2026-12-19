@@ -98,8 +98,11 @@ async def referral_page(update: Update, context: ContextTypes.DEFAULT_TYPE, edit
                 "⚠️ ربط التوكن يتم في المحادثة الخاصة فقط.", show_alert=True)
         return
 
-    ok, _status = referral.claim_reward(uid, require_eligibility=CLONE_REFERRAL_GATE)
-    if not ok:
+    ok, status = referral.claim_reward(uid, require_eligibility=CLONE_REFERRAL_GATE)
+    # "claimed" with no instance row means the owner erased the clone for good
+    # (delete_instance_hard keeps the reward consumed and drops the pointer):
+    # arming a capture there would only dead-end on "not_claimed".
+    if not ok or (status == "claimed" and not inst):
         await _send_ref(
             update, context,
             "⚠️ <b>ربط النسخة مش متاح للحساب ده دلوقتي.</b>\n"
