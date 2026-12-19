@@ -278,3 +278,42 @@ def test_download_image_stops_and_cleans_on_cancel(monkeypatch, tmp_path) -> Non
         asyncio.run(dl.download_image("https://cdn.example/img.jpg", None, _CancellingProgress()))
 
     assert list(tmp_path.iterdir()) == []
+
+
+# ---- the two frames the user must always get -------------------------------
+def test_last_transfer_frame_is_never_dropped() -> None:
+    """A 1.5 MB file finishes inside the edit-throttle window. The closing
+    frame (100% with the real size and speed) must still reach the card,
+    otherwise the user jumps from "preparing" to "uploading" with no number."""
+    ui, rec = _make_ui()
+
+    async def scenario():
+        await ui.status("preparing")
+        ui.start_download()
+        await ui({"pct": 40, "downloaded": 600_000, "total": 1_500_000,
+                  "speed": 900_000, "eta": 1})       # inside the window: dropped
+        await asyncio.sleep(0.45)
+        await ui({"pct": 100, "downloaded": 1_500_000, "total": 1_500_000,
+                  "speed": 1_400_000, "eta": 0})
+        ui.finish()
+
+    _run(scenario())
+    texts = [str(c["args"][0] if c["args"] else c["kwargs"].get("text")) for c in rec.calls]
+    # the closing frame carries the real transferred size, not a bare "complete"
+    assert any("تم تنزيل 1.4 MB" in t or "Downloaded 1.4 MB" in t for t in texts), texts
+
+
+def test_silent_phases_show_elapsed_seconds() -> None:
+    """No percentage exists while the bot analyzes or uploads — the card must
+    still show that time is passing, with the real elapsed seconds."""
+    ui, rec = _make_ui()
+
+    async def scenario():
+        ui.start_ticker()
+        await ui.status("preparing the download")
+        await asyncio.sleep(2.6)
+        ui.finish()
+
+    _run(scenario())
+    texts = [str(c["args"][0] if c["args"] else c["kwargs"].get("text")) for c in rec.calls]
+    assert any("⏱" in t for t in texts), f"no elapsed-time frame: {texts}"

@@ -63,6 +63,81 @@ UPLOAD_RETRY_DELAY = 2
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
+# ---- progress trace (owner diagnostics) ------------------------------------
+# "The bar is not accurate" cannot be answered from a screenshot: the exact
+# numbers the card showed have to be readable. When bot_settings holds a
+# ``progress_trace_ids`` list (comma-separated Telegram ids), every card the
+# listed users see is recorded — phase, rendered text, percentage, bytes,
+# speed, and any edit Telegram rejected. Unset = zero overhead.
+_TRACE_IDS: set[int] = set()
+_TRACE_READ_AT = 0.0
+_TRACE_TABLE_READY = False
+
+
+def _trace_ids() -> set[int]:
+    global _TRACE_IDS, _TRACE_READ_AT
+    now = time.monotonic()
+    if now - _TRACE_READ_AT < 60:
+        return _TRACE_IDS
+    _TRACE_READ_AT = now
+    try:
+        from database.bot_settings import get_setting
+        raw = get_setting("progress_trace_ids", "")
+        _TRACE_IDS = {int(x) for x in raw.replace(" ", "").split(",") if x.isdigit()}
+    except Exception:
+        _TRACE_IDS = set()
+    return _TRACE_IDS
+
+
+def _trace_progress(user_id: int, phase: str, text: str, data: dict | None = None,
+                    error: str = "") -> None:
+    """Queue one trace row without ever blocking the event loop."""
+    try:
+        if int(user_id) not in _trace_ids():
+            return
+    except Exception:
+        return
+    payload = dict(data or {})
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _trace_write(user_id, phase, text, payload, error)
+        return
+    try:
+        loop.run_in_executor(None, _trace_write, user_id, phase, text, payload, error)
+    except Exception:
+        logger.debug("progress trace dispatch failed", exc_info=True)
+
+
+def _trace_write(user_id: int, phase: str, text: str, data: dict,
+                 error: str = "") -> None:
+    global _TRACE_TABLE_READY
+    try:
+        from database import pg
+        if not _TRACE_TABLE_READY:
+            pg.execute(
+                "CREATE TABLE IF NOT EXISTS progress_trace ("
+                "id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, "
+                "ts TIMESTAMPTZ NOT NULL DEFAULT now(), phase TEXT, text TEXT, "
+                "pct INT, downloaded BIGINT, total BIGINT, speed BIGINT, error TEXT)",
+                (),
+            )
+            _TRACE_TABLE_READY = True
+        payload = data or {}
+        pg.execute(
+            "INSERT INTO progress_trace (user_id, phase, text, pct, downloaded, total, speed, error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(user_id), str(phase)[:40], str(text)[:2000],
+                int(payload.get("pct") or 0), int(payload.get("downloaded") or 0),
+                int(payload.get("total") or 0), int(payload.get("speed") or 0),
+                str(error)[:300],
+            ),
+        )
+    except Exception:
+        logger.debug("progress trace write failed", exc_info=True)
+
+
 async def _quiet_edit(edit_fn, *args, **kwargs):
     """Best-effort status edit: never raise on benign/transient Telegram errors."""
     try:
@@ -108,6 +183,9 @@ async def _finish_success_card(status_message, edit_fn, lang):
 # cadence while every phase transition stays instant (first edit after the
 # previous one passes unthrottled because the interval has already elapsed).
 _PROGRESS_MIN_INTERVAL = 1.2
+# The one frame the user must always see: the transfer finished, with its real
+# size and average speed. Allowed sooner than the normal throttle.
+_FINAL_FRAME_MIN_INTERVAL = 0.4
 
 
 def _format_eta(seconds) -> str:
@@ -156,6 +234,13 @@ class _ProgressUI:
         self._finished = False
         self._last_ts = 0.0
         self._last_sig = None
+        # The card must never look frozen while the bot is busy with something
+        # that has no percentage (link analysis, the audio guard, the Telegram
+        # upload). A ticker rewrites the CURRENT phase line with the seconds
+        # that really elapsed, and only when no progress event has landed.
+        self._phase_text = ""
+        self._phase_started = time.monotonic()
+        self._ticker = None
 
     def cancel_check(self):
         """Called from yt-dlp hooks / chunk loops in worker threads."""
@@ -169,6 +254,40 @@ class _ProgressUI:
 
     def finish(self):
         self._finished = True
+        if self._ticker is not None and not self._ticker.done():
+            self._ticker.cancel()
+        self._ticker = None
+
+    def start_ticker(self):
+        """Keep the card alive during phases that have no percentage."""
+        if self._ticker is None or self._ticker.done():
+            try:
+                self._ticker = asyncio.create_task(self._tick())
+            except RuntimeError:
+                self._ticker = None
+
+    async def _tick(self):
+        try:
+            while not self._finished:
+                await asyncio.sleep(2.0)
+                if self._finished or not self._phase_text:
+                    continue
+                if (time.monotonic() - self._last_ts) < 2.0:
+                    continue  # a real progress edit just landed
+                elapsed = int(time.monotonic() - self._phase_started)
+                if elapsed < 2:
+                    continue
+                self._last_ts = time.monotonic()
+                await _quiet_edit(
+                    self.edit_fn,
+                    f"{self._phase_text}\n⏱ <b>{elapsed}s</b>",
+                    parse_mode="HTML",
+                    reply_markup=self.cancel_markup,
+                )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("phase ticker stopped", exc_info=True)
 
     async def status(self, text, signature=None):
         """Show an essential phase line (always includes the 🛑 button)."""
@@ -180,7 +299,11 @@ class _ProgressUI:
             return
         self._last_ts = now
         self._last_sig = sig
-        await _quiet_edit(self.edit_fn, text, parse_mode="HTML", reply_markup=self.cancel_markup)
+        self._phase_text = text
+        self._phase_started = now
+        ok = await _quiet_edit(self.edit_fn, text, parse_mode="HTML", reply_markup=self.cancel_markup)
+        _trace_progress(self.user_id, f"status:{self.phase}", text,
+                        error="" if ok is not None else "edit rejected")
 
     @staticmethod
     def _parse(prog):
@@ -213,11 +336,23 @@ class _ProgressUI:
             return
         pct = max(0.0, min(100.0, data["pct"]))
         now = time.monotonic()
-        if (now - self._last_ts) < _PROGRESS_MIN_INTERVAL:
+        # The transfer's LAST frame is the one that must never be dropped: a
+        # 1.5 MB TikTok finishes before the throttle window opens, and the user
+        # would otherwise jump from "preparing" straight to "uploading" with a
+        # single arbitrary percentage in between (or none at all).
+        is_final = data["total"] > 0 and int(pct) >= 100
+        if (now - self._last_ts) < (_FINAL_FRAME_MIN_INTERVAL if is_final else _PROGRESS_MIN_INTERVAL):
             return
 
         if data["total"] > 0 and int(pct) >= 100:
-            text = t(self.lang, "processing_after_download")
+            # The closing frame of the transfer: say how much really arrived and
+            # how fast, instead of a bare "download complete".
+            speed_text = f"{format_size(int(data['speed']))}/s" if data["speed"] > 0 else "—"
+            text = t(
+                self.lang, "download_complete",
+                downloaded=format_size(data["downloaded"]),
+                speed=speed_text,
+            )
             signature = "processing"
         elif data["total"] > 0:
             bar = make_progress_bar(pct)
@@ -242,11 +377,14 @@ class _ProgressUI:
             )
             signature = f"dl-unknown:{data['downloaded'] // (64 * 1024)}"
 
-        if signature == self._last_sig:
+        if signature == self._last_sig and not is_final:
             return
         self._last_ts = now
         self._last_sig = signature
-        await _quiet_edit(self.edit_fn, text, parse_mode="HTML", reply_markup=self.cancel_markup)
+        self._phase_text = text
+        ok = await _quiet_edit(self.edit_fn, text, parse_mode="HTML", reply_markup=self.cancel_markup)
+        _trace_progress(self.user_id, "progress", text, data,
+                        error="" if ok is not None else "edit rejected")
 
 
 def _safe_store(fn, *args, **kwargs):
@@ -1082,6 +1220,7 @@ async def download_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # the 🛑 button do NOT — quiet mode must never remove the cancel control.
     show_progress = bool(settings.get("notify_progress", 1)) and not bool(settings.get("quiet_mode"))
     ui = _ProgressUI(progress_msg, edit_fn, cancel_markup, lang, user.id, show_progress=show_progress)
+    ui.start_ticker()
 
     # Distinct phase: preparing the download — shown even in quiet mode so the
     # user knows the job is alive and can cancel it.

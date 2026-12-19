@@ -38,6 +38,24 @@ an invented one is not.
 5. **A cancelled download never delivers**: temp files are deleted and nothing is
    sent.
 
+## Which frames the user actually sees
+
+A short file (a 1.5 MB TikTok clip takes about three seconds) gets very few
+edits, so the frames at the edges matter more than the middle:
+
+1. **First frame** — the card is replaced the moment the press lands, with the
+   phase («جاري تجهيز التنزيل...»), so the user never stares at a dead button.
+2. **Elapsed ticker** — while a phase has no percentage (analysis, ffmpeg merge,
+   upload), the same card is rewritten every 2 s with the real elapsed time
+   (`⏱ <b>4s</b>`). Time that passes is shown; nothing is invented.
+3. **Closing frame** — the frame that carries 100 % (or the last one before the
+   upload starts) is never throttled, and it reports the real transferred size
+   and the average speed: `✅ تم تنزيل 17.0 MB · 4.6 MB/s`. Then the card moves
+   to the processing/upload phase.
+
+Between those, edits are throttled to 1.2 s; the throttle never applies to the
+first frame of a phase or to the closing frame.
+
 ## Per-engine table
 
 | Engine (platform) | Download path | Percentage is computed from | Accuracy | 🛑 behaviour |
