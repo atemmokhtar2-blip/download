@@ -182,3 +182,40 @@ def test_annotate_skips_rows_without_their_own_url(monkeypatch):
     out = downloader.annotate_media_size(info)
     got = {q["label"]: q.get("filesize") for q in out["qualities"]}
     assert got == {"1080p": 3_000_000, "576p": 800_000, "best": None}, got
+
+
+def test_tiktok_resolution_is_reused_between_analyze_and_download():
+    """TikTok costs 5-8 s per resolution; the second one was pure waste."""
+    from services.engines.major import _tiktok_cache_get, _tiktok_cache_put
+
+    url = "https://www.tiktok.com/@x/video/1"
+    meta = {"play_url": "https://cdn/x.mp4", "renditions": [{"height": 720, "url": "https://cdn/x.mp4"}]}
+    _tiktok_cache_put(url, meta)
+    assert _tiktok_cache_get(url) is meta
+    assert _tiktok_cache_get("https://www.tiktok.com/@x/video/2") is None
+
+
+def test_tiktok_cache_ignores_an_empty_resolution():
+    from services.engines.major import _tiktok_cache_get, _tiktok_cache_put
+
+    url = "https://www.tiktok.com/@x/video/3"
+    _tiktok_cache_put(url, {"error_reason": "x"})
+    assert _tiktok_cache_get(url) is None
+
+
+def test_pinterest_analyze_measures_the_pin_size(monkeypatch):
+    import asyncio
+
+    from services import downloader
+    from services.engines import major
+    from services import pinterest_scraper
+
+    monkeypatch.setattr(
+        pinterest_scraper, "scrape_pinterest",
+        lambda url: {"play_url": "https://cdn/pin.mp4", "media_type": "video", "qualities": []},
+    )
+    monkeypatch.setattr(downloader, "measure_media_size", lambda *a, **k: 18_403_864)
+
+    info = asyncio.run(major.PinterestEngine().analyze("https://www.pinterest.com/pin/1/"))
+    assert info["filesize"] == 18_403_864
+    assert info["filesize_text"]

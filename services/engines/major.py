@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from functools import partial
 from typing import Callable
 
@@ -99,6 +100,37 @@ def _pick_tiktok_rendition(renditions: list, quality_label: str) -> str:
     return rows[0][1]
 
 
+_TIKTOK_RESOLVE_CACHE: dict[str, tuple[float, dict]] = {}
+_TIKTOK_RESOLVE_TTL = 600.0
+_TIKTOK_RESOLVE_MAX = 64
+
+
+def _tiktok_cache_get(url: str) -> dict | None:
+    """The resolution the analyze step already paid for.
+
+    TikTok costs 5-8 s of server work per resolution, and the bot resolved the
+    same link twice (analyze, then again when the user pressed a quality). The
+    second resolution is what made the wait feel twice as long.
+    """
+    entry = _TIKTOK_RESOLVE_CACHE.get(url)
+    if not entry:
+        return None
+    stored_at, meta = entry
+    if (time.monotonic() - stored_at) > _TIKTOK_RESOLVE_TTL:
+        _TIKTOK_RESOLVE_CACHE.pop(url, None)
+        return None
+    return meta
+
+
+def _tiktok_cache_put(url: str, meta: dict) -> None:
+    if not isinstance(meta, dict) or not (meta.get("play_url") or meta.get("renditions")):
+        return
+    if len(_TIKTOK_RESOLVE_CACHE) >= _TIKTOK_RESOLVE_MAX:
+        oldest = min(_TIKTOK_RESOLVE_CACHE, key=lambda k: _TIKTOK_RESOLVE_CACHE[k][0])
+        _TIKTOK_RESOLVE_CACHE.pop(oldest, None)
+    _TIKTOK_RESOLVE_CACHE[url] = (time.monotonic(), meta)
+
+
 class TikTokEngine(PlatformEngine):
     name = "TikTokEnginePro"
     techniques = (
@@ -122,6 +154,7 @@ class TikTokEngine(PlatformEngine):
         try:
             tk = await loop.run_in_executor(get_executor(), scrape_tiktok, url)
             if tk and (tk.get("play_url") or tk.get("images") or tk.get("album_items") or tk.get("image_url")):
+                _tiktok_cache_put(url, tk)
                 normalized = downloader._normalize_tiktok_info(tk, url)
                 normalized["engine_profile"] = "providers-race+cdn-probe+photo-mode"
                 normalized["source"] = tk.get("source") or normalized.get("source")
@@ -187,8 +220,11 @@ class TikTokEngine(PlatformEngine):
         resolved_page_url = url
         if candidate_play:
             direct_candidates.append({"provider": "telegram-play-url", "play_url": candidate_play, "score": 9999})
+        cached_meta = _tiktok_cache_get(url)
         try:
-            meta = await loop.run_in_executor(get_executor(), scrape_tiktok, url)
+            meta = cached_meta or await loop.run_in_executor(get_executor(), scrape_tiktok, url)
+            if meta and not cached_meta:
+                _tiktok_cache_put(url, meta)
             if meta:
                 resolved_page_url = meta.get("webpage_url") or meta.get("url") or url
                 # Honour the quality the user pressed: TikTok publishes a real
@@ -511,6 +547,14 @@ class PinterestEngine(PlatformEngine):
             if pin and (pin.get("image_url") or pin.get("play_url") or pin.get("album_items")):
                 pin.setdefault("platform", "Pinterest")
                 pin["engine_profile"] = pin.get("engine_profile") or "pinterest-downloader+pin-resource+gallery-dl+html+cdn-probe"
+                # A pin resolves to one file, so its exact size is one ranged
+                # request away: the card shows it before the user presses.
+                try:
+                    await loop.run_in_executor(
+                        get_executor(), downloader.annotate_media_size, pin
+                    )
+                except Exception as exc:
+                    error_logger.debug("Pinterest size probe skipped: %s", exc)
                 return self._tag(pin)
         except Exception as exc:
             error_logger.error("PinterestEnginePro scraper analyze failed: %s", exc)
