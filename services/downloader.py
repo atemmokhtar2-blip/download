@@ -2244,13 +2244,12 @@ def annotate_media_size(info: dict | None, referer: str | None = None) -> dict |
         for index, row in enumerate(rows[:4]):
             row_url = row.get("play_url") or ""
             if not isinstance(row_url, str) or not row_url.startswith("http"):
-                per_row = {}
-                break
+                # A row with no url of its own (the "best"/audio rows) stays
+                # unmeasured rather than borrowing another rendition's size.
+                continue
             measured_row = measure_media_size(row_url, referer=referer or info.get("url"))
-            if not measured_row:
-                per_row = {}
-                break
-            per_row[index] = measured_row
+            if measured_row:
+                per_row[index] = measured_row
     if per_row:
         try:
             from utils.helpers import format_size as _fmt

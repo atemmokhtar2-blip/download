@@ -164,3 +164,21 @@ def test_quality_gate_keeps_the_per_rendition_url():
         {"label": "720p", "format_id": "best", "play_url": "https://cdn/720.mp4"},
     ])
     assert {r.get("play_url") for r in rows} == {"https://cdn/1080.mp4", "https://cdn/720.mp4"}
+
+
+def test_annotate_skips_rows_without_their_own_url(monkeypatch):
+    monkeypatch.setattr(
+        downloader, "measure_media_size",
+        lambda url, **k: {"https://cdn/1080.mp4": 3_000_000, "https://cdn/576.mp4": 800_000}.get(url, 0),
+    )
+    info = {
+        "play_url": "https://cdn/1080.mp4",
+        "qualities": [
+            {"label": "1080p", "play_url": "https://cdn/1080.mp4"},
+            {"label": "576p", "play_url": "https://cdn/576.mp4"},
+            {"label": "best"},
+        ],
+    }
+    out = downloader.annotate_media_size(info)
+    got = {q["label"]: q.get("filesize") for q in out["qualities"]}
+    assert got == {"1080p": 3_000_000, "576p": 800_000, "best": None}, got
