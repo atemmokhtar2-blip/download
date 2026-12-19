@@ -117,7 +117,7 @@ def _merge_measured_quality_fields(entry: dict, candidate: dict, height: int) ->
     frame rate, container). Those fields drive the quality card and let the
     bot show "1080p · 42.1 MB · 1.6 Mbps" instead of a bare label.
     """
-    for key in ("filesize", "bitrate_kbps", "ext", "fps", "tier", "stream_format_id"):
+    for key in ("filesize", "bitrate_kbps", "ext", "fps", "tier", "stream_format_id", "play_url"):
         value = candidate.get(key)
         if value not in (None, "", 0) and not entry.get(key):
             entry[key] = value

@@ -155,3 +155,12 @@ def test_annotate_measures_each_rendition_separately(monkeypatch):
     out = downloader.annotate_media_size(info)
     got = [(q["label"], q["filesize"]) for q in out["qualities"]]
     assert got == [("1080p", 3_000_000), ("720p", 1_500_000), ("576p", 800_000)], got
+
+
+def test_quality_gate_keeps_the_per_rendition_url():
+    """The gate must not drop the url each rendition is measured from."""
+    rows = downloader.normalize_qualities([
+        {"label": "1080p", "format_id": "best", "play_url": "https://cdn/1080.mp4"},
+        {"label": "720p", "format_id": "best", "play_url": "https://cdn/720.mp4"},
+    ])
+    assert {r.get("play_url") for r in rows} == {"https://cdn/1080.mp4", "https://cdn/720.mp4"}
