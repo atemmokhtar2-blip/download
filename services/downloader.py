@@ -461,10 +461,16 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
 
         def hook(d):
             _cancel_from_hook()
-            if d.get("status") != "downloading":
+            status = d.get("status")
+            if status not in ("downloading", "finished"):
                 return
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes") or 0
+            if status == "finished" and total and downloaded < total:
+                # The last "downloading" sample can arrive just under 100% (or
+                # be throttled away). The finished event is the file being
+                # complete, so it always carries the closing numbers.
+                downloaded = total
             fname = d.get("filename") or ""
             if not agg["expected_total"]:
                 # yt-dlp publishes the size of EVERY stream it is about to

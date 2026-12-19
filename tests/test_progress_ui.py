@@ -170,18 +170,27 @@ def test_distinct_phase_signatures_are_not_throttled() -> None:
 
 
 # ----------------------------------------------- phase gating vs late events
-def test_end_download_drops_late_progress_but_keeps_status() -> None:
+def test_end_download_keeps_the_closing_frame_and_drops_late_noise() -> None:
+    """Evidence from the production trace: the closing 100% lands after
+    end_download(), and dropping it is what left the card with no size at all.
+    It must render before the upload line — but never after it."""
     ui, rec = _make_ui()
-    ui.start_download()
-    _run(ui({"pct": 45, "downloaded": 45, "total": 100, "speed": 1, "eta": 55}))
-    assert len(rec.calls) == 1
 
-    ui.end_download()
-    _run(ui({"pct": 100, "downloaded": 100, "total": 100, "speed": 0, "eta": 0}))
-    assert len(rec.calls) == 1          # late 100% dropped
+    async def scenario():
+        ui.start_download()
+        await ui({"pct": 45, "downloaded": 45, "total": 100, "speed": 1, "eta": 55})
+        ui.end_download()
+        await ui({"pct": 100, "downloaded": 100, "total": 100, "speed": 0, "eta": 0})
+        await ui.status("uploading", signature="uploading")
+        # a duplicate late frame after the upload line must NOT overwrite it
+        await ui({"pct": 100, "downloaded": 100, "total": 100, "speed": 0, "eta": 0})
+        ui.finish()
 
-    _run(ui.status("uploading", signature="uploading"))
-    assert len(rec.calls) == 2          # essential phase still goes through
+    _run(scenario())
+    texts = [str(c["args"][0]) for c in rec.calls]
+    assert len(texts) == 3, texts                      # progress, closing, upload
+    assert "تم تنزيل" in texts[1]
+    assert texts[2].startswith("uploading") or "uploading" in texts[2]
 
 
 def test_finish_drops_everything() -> None:
@@ -382,3 +391,30 @@ def test_analyze_ticker_stops_before_the_result_is_written(monkeypatch) -> None:
     monkeypatch.setattr(H, "analyze_url", _quick)
     _run(H._analyze_with_ticker(_Msg(), "https://example.com/x", "ar"))
     assert seen == [], seen
+
+
+def test_closing_frame_survives_the_phase_flip() -> None:
+    """The engine finishes, end_download() runs, and the 100% event lands after.
+
+    Measured on the production trace: a real Instagram download showed only
+    "preparing" then "uploading", with no size, because the last progress event
+    was processed after the card had already moved to the upload phase.
+    """
+    ui, rec = _make_ui()
+
+    async def scenario():
+        await ui.status("preparing")
+        ui.start_download()
+        await ui({"pct": 0, "downloaded": 1492, "total": 4_422_813, "speed": 0, "eta": 0})
+        ui.end_download()
+        # the queued closing event arrives late, after the phase changed
+        await ui({"pct": 100, "downloaded": 4_422_813, "total": 4_422_813,
+                  "speed": 1_200_000, "eta": 0})
+        await ui.status("uploading")
+        ui.finish()
+
+    _run(scenario())
+    texts = [str(c["args"][0]) for c in rec.calls]
+    finals = [t for t in texts if "تم تنزيل" in t]
+    assert len(finals) == 1, texts
+    assert "4.2 MB" in finals[0], finals

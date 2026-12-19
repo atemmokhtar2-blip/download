@@ -289,6 +289,7 @@ class _ProgressUI:
         self._pending_final = None
         self._final_task = None
         self._transfer_size = ""
+        self._upload_shown = False
 
     def cancel_check(self):
         """Called from yt-dlp hooks / chunk loops in worker threads."""
@@ -382,6 +383,8 @@ class _ProgressUI:
         # The transfer's closing frame always lands before the phase that
         # follows it (upload), even when it was still being debounced.
         await self._flush_pending_final()
+        if signature and str(signature).startswith("uploading"):
+            self._upload_shown = True
         if self._transfer_size and signature and str(signature).startswith("uploading"):
             # The card keeps the size of what was actually downloaded visible
             # while the upload runs, so the number does not vanish in a blink.
@@ -425,11 +428,20 @@ class _ProgressUI:
 
     async def __call__(self, prog):
         """Progress event scheduled from a downloader worker thread."""
-        if self._finished or self.phase != "download" or not self.show_progress:
+        if self._finished or not self.show_progress:
             return
         data = self._parse(prog)
         if data is None:
             return
+        if self.phase != "download":
+            # The engine finishes the file and end_download() flips the phase
+            # before the queued last progress event is processed. That event is
+            # the one carrying 100% and the real size — never drop it, unless
+            # the upload line has already replaced the card.
+            if not (data["total"] > 0 and int(max(0.0, min(100.0, data["pct"]))) >= 100):
+                return
+            if self._upload_shown:
+                return
         pct = max(0.0, min(100.0, data["pct"]))
         now = time.monotonic()
         # The transfer's LAST frame is the one that must never be dropped: a
@@ -479,6 +491,9 @@ class _ProgressUI:
             # Debounced so a video+audio merge shows the merged size once.
             self._transfer_size = format_size(int(data["downloaded"]))
             self._hold_final(text, data)
+            if self.phase != "download":
+                # The transfer is already over: show the closing frame now.
+                await self._flush_pending_final()
             return
         self._last_ts = now
         self._last_sig = signature
