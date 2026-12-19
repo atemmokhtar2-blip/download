@@ -2219,6 +2219,15 @@ def annotate_media_size(info: dict | None, referer: str | None = None) -> dict |
     """
     if not info or info.get("filesize"):
         return info
+    # A multi-rendition resolver (ok.ru, Rumble, Vimeo) lists several different
+    # files: one probe of the best one would stamp "3.2 GB" on the 144p row too.
+    # No size beats a size attached to the wrong rendition.
+    distinct = {
+        c for c in (info.get("video_candidates") or [])
+        if isinstance(c, str) and c.startswith("http")
+    }
+    if len(distinct) > 1:
+        return info
     target = info.get("play_url") or ""
     if not target:
         items = info.get("album_items") or []

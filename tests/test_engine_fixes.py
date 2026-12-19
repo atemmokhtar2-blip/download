@@ -106,3 +106,16 @@ def test_measure_media_size_never_reports_a_playlist_length(monkeypatch):
     monkeypatch.setattr(downloader.tls, "get", fake_get)
     assert downloader.measure_media_size("https://cdn.example/master.m3u8?token=1") == 0
     assert calls == []   # no request is made at all
+
+
+def test_annotate_skips_multi_rendition_resolvers(monkeypatch):
+    """One probe cannot speak for six renditions: no size instead of a wrong one."""
+    monkeypatch.setattr(downloader, "measure_media_size", lambda *a, **k: 3_200_000_000)
+    info = {
+        "play_url": "https://cdn.example/1080.mp4",
+        "video_candidates": ["https://cdn.example/1080.mp4", "https://cdn.example/144.mp4"],
+        "qualities": [{"label": "1080p"}, {"label": "144p"}],
+    }
+    out = downloader.annotate_media_size(info)
+    assert "filesize" not in out
+    assert all("filesize" not in q for q in out["qualities"])
