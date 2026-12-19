@@ -66,6 +66,18 @@ class EmbedFallbackEngine(YtDlpFallbackEngine):
             if meta:
                 meta["platform"] = self.platform_label
                 meta["engine_profile"] = meta.get("engine_profile") or "direct-resolver+yt-dlp-fallback"
+                # The direct resolver hands back one file, so its exact size is
+                # one ranged request away — that is what lets the card show
+                # "1.5 MB" before the user presses anything.
+                if not meta.get("error_reason"):
+                    try:
+                        from services import downloader
+
+                        await loop.run_in_executor(
+                            get_executor(), downloader.annotate_media_size, meta
+                        )
+                    except Exception as exc:
+                        error_logger.debug("%s size probe skipped: %s", self.name, exc)
                 return self._tag(meta)
         except Exception as exc:
             error_logger.error("%s direct resolve failed: %s", self.name, exc)
