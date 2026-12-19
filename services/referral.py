@@ -742,21 +742,35 @@ def delete_instance_hard(instance_id: int) -> dict[str, int]:
 
 # ---- reward claim (atomic, single-shot) --------------------------------------------
 
-def claim_reward(user_id: int) -> tuple[bool, str]:
-    """Atomically move eligible -> awaiting_token. Only ONE call ever wins,
-    even under double-taps or retries. Returns (ok, reason)."""
+def claim_reward(user_id: int, *, require_eligibility: bool = True) -> tuple[bool, str]:
+    """Atomically move (eligible) -> awaiting_token. Only ONE call ever wins,
+    even under double-taps or retries. Returns (ok, reason).
+
+    ``require_eligibility=False`` opens the SAME flow for a user who has not
+    reached the referral target: the row is moved from whatever non-claimed
+    status it holds. The «🎁 اكسب نسختك من البوت» entry uses that while
+    CLONE_REFERRAL_GATE is off (owner's instruction, Dec 19, 2026); the
+    default stays strict so the referral rule is one flag away.
+    """
     uid = int(user_id)
     _ensure_reward_row(uid)
     reward = pg.fetchone("SELECT status, qualified_count FROM referral_rewards WHERE user_id = ?", (uid,)) or {}
     status = reward.get("status", "progress")
     if status in ("awaiting_token", "claimed"):
         return True, status  # already in the flow — idempotent
-    if status != "eligible":
+    if require_eligibility and status != "eligible":
         return False, "not_eligible"
-    affected = pg.execute(
-        "UPDATE referral_rewards SET status = 'awaiting_token' WHERE user_id = ? AND status = 'eligible'",
-        (uid,),
-    )
+    if require_eligibility:
+        affected = pg.execute(
+            "UPDATE referral_rewards SET status = 'awaiting_token' WHERE user_id = ? AND status = 'eligible'",
+            (uid,),
+        )
+    else:
+        affected = pg.execute(
+            "UPDATE referral_rewards SET status = 'awaiting_token' "
+            "WHERE user_id = ? AND status NOT IN ('awaiting_token', 'claimed')",
+            (uid,),
+        )
     if not affected:
         # Lost a race against another press — re-read; treat as already claimed.
         reward = pg.fetchone("SELECT status FROM referral_rewards WHERE user_id = ?", (uid,)) or {}

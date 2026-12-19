@@ -91,6 +91,13 @@ CACHE_MAX_SIZE = int(os.getenv("CACHE_MAX_SIZE", "1000"))
 MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "").strip().lstrip("@") or "K_J7Bot"
 # Qualified referrals required to earn a clone instance.
 REFERRAL_TARGET = int(os.getenv("REFERRAL_TARGET", "70"))
+# CLONE_REFERRAL_GATE: does the referral target still gate «🎁 اكسب نسختك من
+# البوت»? OFF (the default since Dec 19, 2026) means tapping that button only
+# asks for a bot token — no progress states, no eligibility check — while the
+# referral engine keeps counting in the background for when it comes back.
+# Set CLONE_REFERRAL_GATE=1 to require the referral target again before the
+# token step opens.
+CLONE_REFERRAL_GATE = os.getenv("CLONE_REFERRAL_GATE", "0").strip().lower() in ("1", "true", "yes", "on")
 # Encryption key for stored clone bot tokens (any long random string).
 # If empty, a key is derived from TELEGRAM_BOT_TOKEN — setting this explicitly
 # is strongly recommended in production.

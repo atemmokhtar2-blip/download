@@ -175,16 +175,15 @@ def build_home(settings: dict, is_clone: bool = False) -> tuple[str, list]:
         "اختار القسم اللي عايز تعدّله:"
     )
     if is_clone:
-        # Inside a PRIVATE CLONE the referral center and the plans card are
-        # MAIN-bot product pages — clone users get ONE direct door to the
-        # main bot instead ("اصنع بوتك الخاص"), and "الخطط والحدود" is not
-        # offered here at all. The MAIN bot's menu below stays untouched.
+        # Inside a PRIVATE CLONE the referral entry is a MAIN-bot page —
+        # clone users get ONE direct door to the main bot instead
+        # ("اصنع بوتك الخاص"). The MAIN bot's menu below stays untouched.
         head = [[("🟢 🤖 اصنع بوتك الخاص", _main_bot_url())]]
     else:
-        head = [
-            [("🟢 🎁 اكسب نسختك من البوت", "settings:referral")],
-            [("🔵 📊 الخطط والحدود", "settings:plan")],
-        ]
+        # The «📊 الخطط والحدود» card was removed from the menu entirely
+        # (owner's instruction, Dec 19, 2026). Only the one-step «🎁 اكسب
+        # نسختك من البوت» entry (token linking) is offered now.
+        head = [[("🟢 🎁 اكسب نسختك من البوت", "settings:referral")]]
     rows = head + [
         [("🔵 🎯 الجودة والحجم", "settings:quality")],
         [("🔵 📦 طريقة الاستلام", "settings:delivery")],
@@ -597,28 +596,14 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await referral_page(update, context, edit=True)
         return
 
-    # 📊 Plan card — the full Basic-vs-Pro comparison (what exists / what
-    # doesn't) and which plan THIS bot runs under. Visible to every user.
+    # 📊 The plans card is gone from the menu (owner's instruction, Dec 19,
+    # 2026). A stale or forged «settings:plan» callback — from a message sent
+    # before the removal — just lands back on the settings home; the plan
+    # POLICY itself (services/plan_policy.py) still enforces every limit.
     if data == "settings:plan":
-        from services import plan_policy
-        if _is_clone_bot(context):
-            # The plans card is a MAIN-bot page — removed from the clone's
-            # menu. A stale/forged callback inside a clone simply lands back
-            # on the clone's home menu (server-side, decided by the RUNNING
-            # bot, not by the callback data).
-            text, rows = build_home(get_user_settings(uid), is_clone=True)
-            await safe_edit(query.edit_message_text, text, parse_mode="HTML",
-                            reply_markup=_mk(rows))
-            return
-        from utils.telegram_rich import edit_plan_table
-        fallback_text = plan_policy.plan_summary_text(plan_policy.plan_context(context.bot))
-        await edit_plan_table(
-            query,
-            context,
-            plan_policy,
-            reply_markup=_mk([[("🔵 ↩️ رجوع", "settings:home")]]),
-            fallback_text=fallback_text,
-        )
+        text, rows = build_home(get_user_settings(uid), is_clone=_is_clone_bot(context))
+        await safe_edit(query.edit_message_text, text, parse_mode="HTML",
+                        reply_markup=_mk(rows))
         return
 
     # Re-download from history must actually START a download, so it lives in

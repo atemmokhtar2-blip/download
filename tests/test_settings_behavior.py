@@ -16,25 +16,25 @@ import pytest
 
 # ---- lifetime persistence --------------------------------------------------
 
-def test_clone_menu_hides_referral_and_plans_but_links_main_bot():
-    """Inside a PRIVATE CLONE the settings menu must NOT show the referral
-    center ("اكسب نسختك من البوت") nor the plans card ("الخطط والحدود") —
-    those belong to the MAIN bot. Instead the clone shows ONE direct URL
-    door: "اصنع بوتك الخاص" -> t.me/<main bot>. The MAIN bot's menu keeps
-    both entries exactly as before (nothing removed there)."""
+def test_plans_card_is_gone_and_clone_menu_links_main_bot():
+    """The «📊 الخطط والحدود» card was removed from the settings menu for good
+    (owner's instruction, Dec 19, 2026) — it must not appear in the MAIN bot
+    menu nor in a clone. Inside a PRIVATE CLONE the referral entry stays a
+    MAIN-bot page too: the clone shows ONE direct URL door instead."""
     from handlers.settings_menu import build_home, _main_bot_username
 
     s = {"video_quality": "auto", "delivery_mode": "video",
          "max_file_size_mb": 100, "notify_complete": 1}
 
-    # MAIN bot menu — unchanged: referral + plans both present, no URL door.
+    # MAIN bot menu — the one-step referral entry stays, the plans card is gone.
     _t_main, rows_main = build_home(s)
     flat_main = [cb for row in rows_main for _label, cb in row]
     assert "settings:referral" in flat_main
-    assert "settings:plan" in flat_main
+    assert "settings:plan" not in flat_main
     assert not any(str(cb).startswith("https://") for cb in flat_main)
 
-    # CLONE menu — both entries gone, one URL door to the main bot instead.
+    # CLONE menu — the referral entry is hidden too; one URL door to the main
+    # bot instead, and still no plans card.
     _t_clone, rows_clone = build_home(s, is_clone=True)
     flat_clone = [cb for row in rows_clone for _label, cb in row]
     assert "settings:referral" not in flat_clone
