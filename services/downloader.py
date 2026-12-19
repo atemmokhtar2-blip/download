@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -456,6 +457,7 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
         # finished streams into the totals so the percentage only ever climbs.
         agg = {"file": None, "file_total": 0, "done_bytes": 0, "expected_total": 0}
         started = time.monotonic()
+        rate = _RateMeter()
 
         def hook(d):
             _cancel_from_hook()
@@ -511,7 +513,11 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
             # elapsed time. yt-dlp's instantaneous speed spikes to absurd values
             # with concurrent HLS fragments, which is what made the card look
             # like it was inventing numbers.
-            speed, eta = _rate_metrics(overall_done, overall_total, now - started)
+            speed = rate.sample(overall_done, now)
+            if total and downloaded >= total and overall_done >= overall_total > 0:
+                # closing frame: report the average of the whole transfer
+                speed = rate.average(overall_done, now) or speed
+            eta = _eta_from(speed, overall_done, overall_total)
             try:
                 asyncio.run_coroutine_threadsafe(progress({
                     "pct": pct,
@@ -717,6 +723,57 @@ def _rate_metrics(downloaded: int, total: int, elapsed_seconds: float) -> tuple[
     return speed, eta
 
 
+class _RateMeter:
+    """Speed measured over a short rolling window of real samples.
+
+    Dividing the bytes written by the time since the download was *requested*
+    is wrong: the request spends seconds resolving the link before the first
+    byte arrives, so the first frame divided 1 KB by 5 s and the card read
+    "548 B/s · المتبقي 1:27:38" for a 2.7 MB file that finished in 0.4 s. The
+    meter only starts counting at the first byte, and reports the last couple
+    of seconds, so every number on the card is about the transfer itself.
+    """
+
+    WINDOW = 2.0
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[float, int]] = deque(maxlen=64)
+        self._first_ts: float | None = None
+
+    def sample(self, bytes_done: int, now: float | None = None) -> float:
+        """Record ``bytes_done`` and return bytes/second over the window."""
+        now = time.monotonic() if now is None else now
+        bytes_done = int(bytes_done or 0)
+        if bytes_done <= 0:
+            return 0.0
+        if self._first_ts is None:
+            self._first_ts = now
+        self._samples.append((now, bytes_done))
+        while len(self._samples) > 2 and (now - self._samples[0][0]) > self.WINDOW:
+            self._samples.popleft()
+        t0, b0 = self._samples[0]
+        t1, b1 = self._samples[-1]
+        dt = t1 - t0
+        if dt < 0.05 or b1 <= b0:
+            return 0.0
+        return (b1 - b0) / dt
+
+    def average(self, bytes_done: int, now: float | None = None) -> float:
+        """Bytes/second since the first byte arrived (used for the last frame)."""
+        now = time.monotonic() if now is None else now
+        if not self._first_ts or bytes_done <= 0:
+            return 0.0
+        elapsed = max(now - self._first_ts, 0.001)
+        return float(bytes_done) / elapsed
+
+
+def _eta_from(speed: float, downloaded: int, total: int) -> int:
+    if speed > 0 and total > downloaded > 0:
+        eta = int((total - downloaded) / speed)
+        return eta if eta < 86400 else 0
+    return 0
+
+
 def _download_direct_sync(
     url: str,
     headers: dict | None = None,
@@ -796,6 +853,7 @@ def _download_direct_sync(
 
         downloaded = 0
         start_ts = time.monotonic()
+        rate = _RateMeter()
         last_report_ts = 0.0
         with open(out, "wb") as output:
             for chunk in response.iter_content(chunk_size=256 * 1024):
@@ -821,7 +879,10 @@ def _download_direct_sync(
                     (now - last_report_ts) >= 0.5 or (total and downloaded >= total)
                 ):
                     last_report_ts = now
-                    speed, eta = _rate_metrics(downloaded, total, now - start_ts)
+                    speed = rate.sample(downloaded, now)
+                    if total and downloaded >= total:
+                        speed = rate.average(downloaded, now) or speed
+                    eta = _eta_from(speed, downloaded, total)
                     try:
                         asyncio.run_coroutine_threadsafe(progress({
                             "pct": int(downloaded * 100 / total) if total else 0,
@@ -1055,6 +1116,7 @@ def _run_ffmpeg_with_progress(
         reader = _threading.Thread(target=_reader, daemon=True)
         reader.start()
         started = time.monotonic()
+        rate = _RateMeter()
         deadline = started + timeout
         last_report = 0.0
         try:
@@ -1079,7 +1141,8 @@ def _run_ffmpeg_with_progress(
                         ratio = min(1.0, state["out_time"] / duration_s)
                         pct = min(99, int(ratio * 100))
                         total = int(size / max(ratio, 0.01))
-                    speed, eta = _rate_metrics(size, total, now - started)
+                    speed = rate.sample(size, now)
+                    eta = _eta_from(speed, size, total)
                     try:
                         asyncio.run_coroutine_threadsafe(progress({
                             "pct": pct,

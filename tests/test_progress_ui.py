@@ -119,13 +119,37 @@ def test_unknown_total_shows_size_not_fake_percent() -> None:
 
 def test_100_percent_becomes_processing_not_delivery_done() -> None:
     ui, rec = _make_ui()
-    ui.start_download()
-    _run(ui({"pct": 100, "downloaded": 2048, "total": 2048,
-             "speed": 0, "eta": 0}))
 
+    async def scenario():
+        ui.start_download()
+        await ui({"pct": 100, "downloaded": 2048, "total": 2048, "speed": 0, "eta": 0})
+        ui.end_download()
+        await ui.status("uploading")
+
+    _run(scenario())
     text = rec.calls[0]["args"][0]
     assert "المعالجة" in text
     assert "100%" not in text
+    assert "تم الإرسال" not in text
+
+
+def test_merge_job_shows_one_closing_frame_with_the_merged_size() -> None:
+    """video 100% then audio 100% must not flash two different sizes."""
+    ui, rec = _make_ui()
+
+    async def scenario():
+        ui.start_download()
+        await ui({"pct": 100, "downloaded": 2_800_000, "total": 2_800_000,
+                  "speed": 40e6, "eta": 0})
+        await ui({"pct": 100, "downloaded": 3_100_000, "total": 3_100_000,
+                  "speed": 40e6, "eta": 0})
+        ui.end_download()
+        await ui.status("uploading")
+
+    _run(scenario())
+    finals = [c["args"][0] for c in rec.calls if "تم تنزيل" in str(c["args"][0])]
+    assert len(finals) == 1, finals
+    assert "3.0 MB" in finals[0] or "3.1 MB" in finals[0], finals
 
 
 # ---------------------------------------------------------- edit throttling
@@ -295,6 +319,8 @@ def test_last_transfer_frame_is_never_dropped() -> None:
         await asyncio.sleep(0.45)
         await ui({"pct": 100, "downloaded": 1_500_000, "total": 1_500_000,
                   "speed": 1_400_000, "eta": 0})
+        ui.end_download()
+        await ui.status("uploading")   # the closing frame must land first
         ui.finish()
 
     _run(scenario())

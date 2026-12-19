@@ -185,7 +185,11 @@ async def _finish_success_card(status_message, edit_fn, lang):
 _PROGRESS_MIN_INTERVAL = 1.2
 # The one frame the user must always see: the transfer finished, with its real
 # size and average speed. Allowed sooner than the normal throttle.
-_FINAL_FRAME_MIN_INTERVAL = 0.4
+_FINAL_FRAME_MIN_INTERVAL = 0.0
+# A merge job reports 100% once per stream (video, then audio). Debounce the
+# closing frame a little so the card shows the real final size once, instead of
+# flashing 2.7 MB and then 3.1 MB.
+_FINAL_FRAME_DEBOUNCE = 0.25
 
 
 def _format_eta(seconds) -> str:
@@ -241,6 +245,9 @@ class _ProgressUI:
         self._phase_text = ""
         self._phase_started = time.monotonic()
         self._ticker = None
+        self._pending_final = None
+        self._final_task = None
+        self._transfer_size = ""
 
     def cancel_check(self):
         """Called from yt-dlp hooks / chunk loops in worker threads."""
@@ -257,6 +264,10 @@ class _ProgressUI:
         if self._ticker is not None and not self._ticker.done():
             self._ticker.cancel()
         self._ticker = None
+        if self._final_task is not None and not self._final_task.done():
+            self._final_task.cancel()
+        self._final_task = None
+        self._pending_final = None
 
     def start_ticker(self):
         """Keep the card alive during phases that have no percentage."""
@@ -289,14 +300,58 @@ class _ProgressUI:
         except Exception:
             logger.debug("phase ticker stopped", exc_info=True)
 
+    def _hold_final(self, text, data):
+        """Keep the closing frame for a moment and render the last one."""
+        self._pending_final = (text, data)
+        if self._final_task is not None and not self._final_task.done():
+            self._final_task.cancel()
+        try:
+            self._final_task = asyncio.create_task(self._flush_final())
+        except RuntimeError:
+            self._final_task = None
+
+    async def _flush_pending_final(self):
+        pending, self._pending_final = self._pending_final, None
+        if self._final_task is not None and not self._final_task.done():
+            self._final_task.cancel()
+        self._final_task = None
+        if not pending:
+            return
+        text, data = pending
+        self._last_ts = time.monotonic()
+        self._last_sig = "processing"
+        self._phase_text = text
+        ok = await _quiet_edit(self.edit_fn, text, parse_mode="HTML", reply_markup=self.cancel_markup)
+        _trace_progress(self.user_id, "progress:final", text, data,
+                        error="" if ok is not None else "edit rejected")
+
+    async def _flush_final(self):
+        try:
+            await asyncio.sleep(_FINAL_FRAME_DEBOUNCE)
+        except asyncio.CancelledError:
+            return
+        if self._finished:
+            return
+        await self._flush_pending_final()
+
     async def status(self, text, signature=None):
         """Show an essential phase line (always includes the 🛑 button)."""
         if self._finished:
             return
+        # The transfer's closing frame always lands before the phase that
+        # follows it (upload), even when it was still being debounced.
+        await self._flush_pending_final()
+        if self._transfer_size and signature and str(signature).startswith("uploading"):
+            # The card keeps the size of what was actually downloaded visible
+            # while the upload runs, so the number does not vanish in a blink.
+            first, sep, rest = text.partition("\n")
+            text = f"{first} · {self._transfer_size}{sep}{rest}"
         now = time.monotonic()
         sig = signature or text
         if self._last_sig == sig and (now - self._last_ts) < _PROGRESS_MIN_INTERVAL:
             return
+        if text == self._phase_text and (now - self._last_ts) < 0.5:
+            return  # the same line twice in a blink is noise, not progress
         self._last_ts = now
         self._last_sig = sig
         self._phase_text = text
@@ -378,6 +433,11 @@ class _ProgressUI:
             signature = f"dl-unknown:{data['downloaded'] // (64 * 1024)}"
 
         if signature == self._last_sig and not is_final:
+            return
+        if is_final:
+            # Debounced so a video+audio merge shows the merged size once.
+            self._transfer_size = format_size(int(data["downloaded"]))
+            self._hold_final(text, data)
             return
         self._last_ts = now
         self._last_sig = signature
