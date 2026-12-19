@@ -1075,8 +1075,13 @@ def _build_action_keyboard(
                 if _quality_height(q.get("label", "")) <= _vcap
             ]
         for q in real_qualities:
+            # Show the real size when the engine measured it, so the choice is
+            # informed before the transfer starts (never an invented number).
+            label = f"📹 {q['label']}"
+            if q.get("filesize_text"):
+                label += f" · {q['filesize_text']}"
             keyboard.append([
-                inline_button(f"📹 {q['label']}", callback_data=f"dl_video_{q['label']}{suffix}"),
+                inline_button(label, callback_data=f"dl_video_{q['label']}{suffix}"),
             ])
     elif media_type == "audio":
         keyboard.append([inline_button(t(lang, "download_audio"), callback_data=f"dl_audio{suffix}")])

@@ -2166,6 +2166,81 @@ async def _generic_download_audio(url: str, progress=None, bitrate: str | None =
     )
 
 
+def measure_media_size(url: str, referer: str | None = None, timeout: float = 6.0) -> int:
+    """Exact byte size of a resolved media URL, or 0 when the CDN won't say.
+
+    One ranged GET (``Range: bytes=0-0``) through the browser-TLS client: the
+    ``Content-Range`` header carries the real total. A HEAD is not enough —
+    several CDNs (TikTok's and Instagram's included) answer HEAD without a
+    length or refuse it outright.
+
+    This is what lets the quality card show "1.5 MB" BEFORE the user presses
+    anything, instead of only after the transfer has already finished.
+    """
+    if not url:
+        return 0
+    headers = tls.browser_headers(referer=referer) if hasattr(tls, "browser_headers") else {}
+    headers = dict(headers or {})
+    headers["Range"] = "bytes=0-0"
+    try:
+        response = tls.get(url, headers=headers, timeout=timeout, stream=True)
+    except Exception as exc:
+        logger.debug("size probe failed (%s): %s", url[:80], exc)
+        return 0
+    if response is None:
+        return 0
+    try:
+        hdrs = getattr(response, "headers", {}) or {}
+        content_range = str(hdrs.get("Content-Range") or hdrs.get("content-range") or "")
+        match = re.search(r"/\s*(\d+)\s*$", content_range)
+        if match:
+            return int(match.group(1))
+        length = str(hdrs.get("Content-Length") or hdrs.get("content-length") or "")
+        if length.isdigit() and int(length) > 1:
+            return int(length)
+        return 0
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
+def annotate_media_size(info: dict | None, referer: str | None = None) -> dict | None:
+    """Stamp the real byte size on an analyzed info dict and its qualities.
+
+    Best effort by design: a CDN that refuses the probe leaves the card exactly
+    as it was (no size), never a failed analysis.
+    """
+    if not info or info.get("filesize"):
+        return info
+    target = info.get("play_url") or ""
+    if not target:
+        items = info.get("album_items") or []
+        if items and isinstance(items[0], dict):
+            target = items[0].get("url") or items[0].get("play_url") or ""
+    if not target:
+        return info
+    size = measure_media_size(target, referer=referer or info.get("url"))
+    if not size:
+        return info
+    try:
+        from utils.helpers import format_size
+
+        size_text = format_size(int(size))
+    except Exception:
+        size_text = f"{int(size) // 1024} KB"
+    info["filesize"] = int(size)
+    info["filesize_text"] = size_text
+    info["measured"] = True
+    for quality in info.get("qualities") or []:
+        if isinstance(quality, dict) and not quality.get("filesize"):
+            quality["filesize"] = int(size)
+            quality["filesize_text"] = size_text
+            quality["measured"] = True
+    return info
+
+
 def _normalize_tiktok_info(raw: dict, original_url: str) -> dict:
     """Normalize TikTok scraper output into the downloader contract."""
     images = raw.get("images") or []

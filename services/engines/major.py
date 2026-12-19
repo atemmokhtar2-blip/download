@@ -92,6 +92,15 @@ class TikTokEngine(PlatformEngine):
                 for field in ("width", "height", "music_url", "music_title", "handle"):
                     if tk.get(field):
                         normalized[field] = tk[field]
+                # TikTok hands over one file, so its exact size is one ranged
+                # request away — and that is what lets the card show
+                # "1080p · 1.5 MB" before the user presses anything.
+                try:
+                    await loop.run_in_executor(
+                        get_executor(), downloader.annotate_media_size, normalized
+                    )
+                except Exception as exc:
+                    error_logger.debug("TikTok size probe skipped: %s", exc)
                 return self._tag(normalized)
         except Exception as exc:
             error_logger.error("TikTokEnginePro scraper analyze failed: %s", exc)
@@ -266,6 +275,12 @@ class InstagramEngine(PlatformEngine):
             if ig and (ig.get("image_url") or ig.get("play_url") or ig.get("album_items")):
                 ig.setdefault("platform", "Instagram")
                 ig["engine_profile"] = "graphql+embed+gallery-dl+instaloader+cdn-probe"
+                try:
+                    await loop.run_in_executor(
+                        get_executor(), downloader.annotate_media_size, ig
+                    )
+                except Exception as exc:
+                    error_logger.debug("Instagram size probe skipped: %s", exc)
                 return self._tag(ig)
             if ig and (ig.get("requires_login") or ig.get("error_reason")):
                 # A classified reason beats a generic "analysis failed".

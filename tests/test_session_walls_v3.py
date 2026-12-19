@@ -50,6 +50,10 @@ def test_vk_page_without_player_state_gets_a_verdict(monkeypatch):
 
 
 def test_ok_embed_html_without_options_gets_a_verdict(monkeypatch):
+    # The embed is fetched with browser TLS impersonation now (ok.ru answers a
+    # bare page to a python-requests fingerprint), so the transport under test
+    # is _impersonate_get.
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Resp(text="<html>no data-options</html>"))
     monkeypatch.setattr(ls, "_session", lambda: _Session(_Resp(text="<html>no data-options</html>")))
     out = ls.resolve_odnoklassniki("https://ok.ru/video/17365805309645")
     assert out["error_reason"] == "platform_needs_session"
@@ -62,6 +66,7 @@ def test_ok_embed_reads_the_data_options_player_config(monkeypatch):
         '{"name":"sd","url":"https://vd.okcdn.ru/sd.mp4"}]}'
     )
     page = '<div id="vp" data-options="' + options.replace('"', "&quot;") + '"></div>'
+    monkeypatch.setattr(ls, "_impersonate_get", lambda url, headers=None, timeout=20, allow_redirects=True: _Resp(text=page))
     monkeypatch.setattr(ls, "_session", lambda: _Session(_Resp(text=page)))
     out = ls.resolve_odnoklassniki("https://ok.ru/video/17365805309645")
     assert out["media_type"] == "video"

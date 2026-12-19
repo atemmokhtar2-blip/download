@@ -520,15 +520,11 @@ def resolve_ninegag(url: str) -> dict[str, Any] | None:
             return _blocked_payload(url, post_id, "9GAG", "platform_blocked", "ninegag-page+cloudflare")
         return None
 
-    candidates: list[str] = []
-    for key in ("og:video", "og:video:url", "og:video:secure_url"):
-        value = _unescape_url(_meta_any(html, key))
-        if value and _VIDEO_FILE_RE.search(value) and value not in candidates:
-            candidates.append(value)
-    for value in _video_tag_urls(html):
-        value = _unescape_url(value)
-        if value and _VIDEO_FILE_RE.search(value) and value not in candidates:
-            candidates.append(value)
+    # The post page no longer carries og:video: the player state (and the CDN
+    # URL, e.g. "contentUrl":"https:\/\/img-9gag-fun.9cache.com\/photo\/
+    # <id>_460sv.mp4") lives in an inline JSON blob. Use the full collector so
+    # script-mined and JSON-LD URLs count, not just meta tags.
+    candidates = _collect_video_candidates(html)
     if not candidates:
         if re.search(r"Just a moment|cf-browser-verification|challenge-platform", html or "", re.I):
             return _blocked_payload(url, post_id, "9GAG", "platform_blocked", "ninegag-page+cloudflare")
@@ -2163,6 +2159,43 @@ def _ok_video_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _ok_merge_flashvars(options: dict) -> dict:
+    """Fold ok.ru's player config (data-options -> flashvars -> metadata) in.
+
+    ``data-options`` itself carries only player plumbing; the renditions live in
+    ``flashvars`` (a JSON string) under ``metadata``: ``videos`` (the mp4
+    ladder), ``hlsManifestUrl`` and ``movie`` (title, poster, duration). This is
+    the surface that actually answers for a public video.
+    """
+    if not isinstance(options, dict):
+        return options or {}
+    merged = dict(options)
+    raw = options.get("flashvars")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = None
+    meta = raw.get("metadata") if isinstance(raw, dict) else None
+    if isinstance(meta, dict):
+        if meta.get("videos"):
+            merged["videos"] = meta["videos"]
+        movie = meta.get("movie")
+        if isinstance(movie, dict):
+            if movie.get("title"):
+                merged.setdefault("title", movie["title"])
+                merged.setdefault("movie", movie["title"])
+            if movie.get("poster"):
+                merged.setdefault("thumbnailUrl", movie["poster"])
+            if movie.get("duration") and not merged.get("duration"):
+                merged["duration"] = movie["duration"]
+        if meta.get("hlsManifestUrl"):
+            merged["hlsManifestUrl"] = meta["hlsManifestUrl"]
+        if meta.get("metadataUrl") and not merged.get("metadataUrl"):
+            merged["metadataUrl"] = meta["metadataUrl"]
+    return merged
+
+
 def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
     """Resolve ok.ru videos via the public videoembed JSON endpoint.
 
@@ -2174,11 +2207,17 @@ def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
     if not video_id:
         return None
 
-    s = _session()
-    s.headers.update({"Accept": "application/json", "Referer": "https://ok.ru/"})
     data: dict = {}
     try:
-        r = s.get(f"https://ok.ru/videoembed/{video_id}", timeout=20)
+        # Browser TLS impersonation first: ok.ru serves the player config to a
+        # Chrome handshake and a bare page (no data-options at all) to a
+        # python-requests fingerprint — which is what made this engine answer
+        # "needs session" for videos that are perfectly public.
+        r = _impersonate_get(
+            f"https://ok.ru/videoembed/{video_id}",
+            headers={"Accept": "text/html,application/xhtml+xml", "Referer": "https://ok.ru/"},
+            timeout=20,
+        )
         if int(getattr(r, "status_code", 0) or 0) != 200:
             return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
         try:
@@ -2194,15 +2233,40 @@ def resolve_odnoklassniki(url: str) -> dict[str, Any] | None:
             if not m:
                 # The JSON Accept header can get a different surface back; the
                 # player config lives in the plain HTML page.
-                plain = _session().get(
+                plain = _impersonate_get(
                     f"https://ok.ru/videoembed/{video_id}",
-                    headers={"Accept": "text/html", "Referer": "https://ok.ru/", "User-Agent": _UA},
+                    headers={"Accept": "text/html", "Referer": "https://ok.ru/"},
                     timeout=20,
                 )
                 m = re.search(r'data-options="([^"]+)"', getattr(plain, "text", "") or "")
             if not m:
                 return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")
-            data = json.loads(_html.unescape(m.group(1)))
+            data = _ok_merge_flashvars(json.loads(_html.unescape(m.group(1))))
+            # Still nothing? The metadata endpoint answers the same ladder.
+            if not (isinstance(data, dict) and data.get("videos")):
+                meta_url = ""
+                if isinstance(data, dict):
+                    for key in ("html5url", "url11", "url", "metadataUrl"):
+                        value = data.get(key)
+                        if not isinstance(value, str) or not value:
+                            continue
+                        # ok.ru hands back a relative path ("/video/metadata/…").
+                        meta_url = value if value.startswith("http") else f"https://ok.ru{value}"
+                        break
+                if meta_url:
+                    meta = _impersonate_get(
+                        meta_url,
+                        headers={"Accept": "application/json", "Referer": f"https://ok.ru/videoembed/{video_id}"},
+                        timeout=20,
+                    )
+                    try:
+                        payload = meta.json()
+                    except Exception:
+                        payload = None
+                    if isinstance(payload, dict):
+                        merged = dict(data)
+                        merged.update(payload)
+                        data = merged
     except Exception as exc:
         logger.debug("Odnoklassniki videoembed fetch failed for %s: %s", url, exc)
         return _blocked_payload(url, video_id, "Odnoklassniki", "platform_needs_session", "odnoklassniki-page+no-session")

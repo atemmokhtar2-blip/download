@@ -787,8 +787,12 @@ def _from_embed(url: str) -> dict | None:
     vid = extract_video_id(url)
     if not vid:
         return None
+    # The plugin resolves the href EXACTLY as given: pointing it at a made-up
+    # "/facebook/videos/<id>/" page made Facebook answer "content unavailable"
+    # for videos that are public. Use the real URL the user sent.
+    href = url if url.startswith("http") else f"https://www.facebook.com/videos/{vid}/"
     embed = ("https://www.facebook.com/plugins/video.php?href="
-             + quote(f"https://www.facebook.com/facebook/videos/{vid}/", safe="")
+             + quote(href, safe="")
              + "&show_text=false")
     try:
         r = _http_get(embed, timeout=15)
