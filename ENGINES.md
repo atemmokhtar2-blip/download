@@ -14,7 +14,11 @@ untested engine carries the exact reason it fails and what would unlock it.
    rounded down. Only heights actually observed are shown. Nothing is guessed.
 4. **Audio guard**: a silent file is never delivered. If the direct file has no
    audio, the engine falls back to a yt-dlp video+audio merge.
-5. **Verdict**: a failure returns a machine code (`<platform>_*` or a shared
+5. **Progress & cancel**: every engine reports the bytes (or HLS fragments) it
+   actually wrote and polls the 🛑 flag while it works. The per-platform contract
+   — what the percentage is derived from and how exact it is — lives in
+   [`docs/progress-and-cancel.md`](docs/progress-and-cancel.md).
+6. **Verdict**: a failure returns a machine code (`<platform>_*` or a shared
    `platform_blocked` / `platform_needs_session` / `media_unavailable`) plus Arabic
    and English copy from `handlers/download.py::_friendly_error`. The user is told
    why, never handed a dead link.

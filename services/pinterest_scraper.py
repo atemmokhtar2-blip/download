@@ -1214,7 +1214,8 @@ def scrape_pinterest(url: str) -> dict | None:
     )
 
 
-def download_hls_video(play_url: str, out_path: str, cancel_check=None) -> str | None:
+def download_hls_video(play_url: str, out_path: str, cancel_check=None,
+                       progress=None, loop=None, duration_s: float = 0.0) -> str | None:
     """Download a Pinterest HLS (`.m3u8`) video pin into a faststart MP4 with audio.
 
     Pinterest stores video and audio as SEPARATE streams: the progressive
@@ -1280,14 +1281,22 @@ def download_hls_video(play_url: str, out_path: str, cancel_check=None) -> str |
                 except OSError:
                     pass
             cmd = [
-                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                "-progress", "pipe:1",
                 *header_args,
                 "-i", play_url,
                 *pass_args,
                 path,
             ]
             try:
-                ok = _dl._run_process_cancellable(cmd, cancel_check, timeout=240)
+                # Same live numbers as every other HLS download: bytes on disk
+                # (real) plus a time-based percentage when the playlist length
+                # is known, and 🛑 kills ffmpeg mid-fetch.
+                ok = _dl._run_ffmpeg_with_progress(
+                    cmd, path,
+                    cancel_check=cancel_check, progress=progress, loop=loop,
+                    timeout=240, duration_s=duration_s,
+                )
             except DownloadCancelledError:
                 raise
             except Exception as exc:

@@ -298,6 +298,7 @@ class InstagramEngine(PlatformEngine):
         from services import downloader
         from services.instagram_scraper import scrape_instagram, direct_download_headers
         from middlewares.concurrency import get_executor
+        cancel_check = getattr(progress_callback, "cancel_check", None)
         import asyncio
 
         loop = asyncio.get_running_loop()
@@ -340,7 +341,8 @@ class InstagramEngine(PlatformEngine):
                 loop,
                 prefix,
             )
-            return await downloader.prepare_video_async(path, source=f"instagram-direct:{source}")
+            return await downloader.prepare_video_async(
+                path, source=f"instagram-direct:{source}", cancel_check=cancel_check)
 
         async def _walk(items) -> str | None:
             for candidate, source, prefix in items:
@@ -510,21 +512,14 @@ class PinterestEngine(PlatformEngine):
                 if ".m3u8" in target:
                     safe_name = sanitize_filename(f"pinterest_hls_{hash(target) % 100000}")
                     hls_out = os.path.join(TEMP_DIR, safe_name)
-                    if cancel_check is not None:
-                        path = await loop.run_in_executor(
-                            get_executor(),
-                            download_hls_video,
-                            target,
-                            hls_out,
-                            cancel_check,
-                        )
-                    else:
-                        path = await loop.run_in_executor(
-                            get_executor(),
-                            download_hls_video,
-                            target,
-                            hls_out,
-                        )
+                    path = await loop.run_in_executor(
+                        get_executor(),
+                        partial(
+                            download_hls_video, target, hls_out,
+                            cancel_check=cancel_check,
+                            progress=progress_callback, loop=loop,
+                        ),
+                    )
                     path = await downloader.prepare_video_async(
                         path,
                         source=f"pinterest-hls:{candidate['provider']}",
@@ -615,6 +610,7 @@ class FacebookEngine(PlatformEngine):
         progress_callback: Callable | None = None,
         play_url: str | None = None,
     ) -> str | None:
+        cancel_check = getattr(progress_callback, "cancel_check", None)
         from services import downloader
         from services.facebook_scraper import scrape_facebook
         from middlewares.concurrency import get_executor
@@ -674,13 +670,9 @@ class FacebookEngine(PlatformEngine):
                     f"facebook-{source}",
                 )
                 if path:
-                    path = await downloader.prepare_video_async(path, source=f"facebook-direct:{source}")
+                    path = await downloader.prepare_video_async(
+                        path, source=f"facebook-direct:{source}", cancel_check=cancel_check)
                     if path:
-                        if progress_callback:
-                            try:
-                                await progress_callback({"pct": 100, "downloaded": 1, "total": 1, "speed": 0, "eta": 0})
-                            except Exception:
-                                pass
                         return downloader._enforce_max_file_size(path)
                 download_logger.info("Facebook direct candidate failed/was silent source=%s", source)
             except downloader.FileTooLargeError:
@@ -822,10 +814,11 @@ class TwitterEngine(PlatformEngine):
                 if ".m3u8" in candidate:
                     direct_path = await loop.run_in_executor(
                         get_executor(),
-                        downloader.download_hls_mp4,
-                        candidate,
-                        "xdl-twitter",
-                        {"Referer": "https://twitter.com/"},
+                        partial(
+                            downloader.download_hls_mp4, candidate, "xdl-twitter",
+                            {"Referer": "https://twitter.com/"}, 420,
+                            progress=progress_callback, loop=loop, cancel_check=cancel_check,
+                        ),
                     )
                 else:
                     direct_path = await loop.run_in_executor(
@@ -932,6 +925,7 @@ class RedditEngine(PlatformEngine):
         progress_callback: Callable | None = None,
         play_url: str | None = None,
     ) -> str | None:
+        cancel_check = getattr(progress_callback, "cancel_check", None)
         from services import downloader
         from services.reddit_scraper import scrape_reddit
         from middlewares.concurrency import get_executor
@@ -985,10 +979,11 @@ class RedditEngine(PlatformEngine):
                 if ".m3u8" in candidate:
                     direct_path = await loop.run_in_executor(
                         get_executor(),
-                        downloader.download_hls_mp4,
-                        candidate,
-                        "xdl-reddit",
-                        {"Referer": "https://www.reddit.com/"},
+                        partial(
+                            downloader.download_hls_mp4, candidate, "xdl-reddit",
+                            {"Referer": "https://www.reddit.com/"}, 420,
+                            progress=progress_callback, loop=loop, cancel_check=cancel_check,
+                        ),
                     )
                 else:
                     direct_path = await loop.run_in_executor(
@@ -1001,7 +996,8 @@ class RedditEngine(PlatformEngine):
                         loop,
                         "xdl-reddit",
                     )
-                direct_path = await downloader.prepare_video_async(direct_path, source=f"reddit-direct:{source}")
+                direct_path = await downloader.prepare_video_async(
+                    direct_path, source=f"reddit-direct:{source}", cancel_check=cancel_check)
                 if direct_path:
                     return direct_path
                 download_logger.info("Reddit direct candidate failed/was silent source=%s", source)

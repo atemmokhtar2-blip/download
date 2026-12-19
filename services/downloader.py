@@ -455,6 +455,7 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
         # fall back to 0% — the exact "the progress is fake" symptom. Roll the
         # finished streams into the totals so the percentage only ever climbs.
         agg = {"file": None, "file_total": 0, "done_bytes": 0, "expected_total": 0}
+        started = time.monotonic()
 
         def hook(d):
             _cancel_from_hook()
@@ -483,22 +484,41 @@ def _base_opts(progress=None, loop: asyncio.AbstractEventLoop | None = None) -> 
                 # A new stream started: the previous one is fully on disk.
                 agg["done_bytes"] += int(agg["file_total"] or 0)
                 agg["file"] = fname
-            agg["file_total"] = total
-            denominator = agg["expected_total"] or (agg["done_bytes"] + int(total or 0))
+            agg["file_total"] = int(total or 0)
+            denominator = agg["expected_total"] or (agg["done_bytes"] + agg["file_total"])
             overall_total = int(denominator) if denominator else 0
             overall_done = int(agg["done_bytes"] + downloaded)
             now = time.monotonic()
             if (now - last_report["ts"]) < 0.5 and not (total and downloaded >= total):
                 return
             last_report["ts"] = now
-            pct = min(100, int(overall_done * 100 / overall_total)) if overall_total else 0
+            # HLS has no Content-Length, so the size yt-dlp reports is only an
+            # estimate and it wobbles by hundreds of MB while fragments land.
+            # The fragment counter, however, is exact: "fragment 54 of 64" IS
+            # the download's real position. Use it for the percentage and derive
+            # the size from it, so the bar and the numbers agree.
+            frag_n = int(d.get("fragment_count") or 0)
+            frag_i = int(d.get("fragment_index") or 0)
+            pct = 0
+            if frag_n > 0 and agg["done_bytes"] == 0:
+                pct = min(99, int(frag_i * 100 / frag_n))
+                # The size shown next to the bar is derived from the exact
+                # fragment position, so "84% · 500 MB / 590 MB" always adds up.
+                overall_total = int(overall_done * 100 / pct) if pct else 0
+            elif overall_total:
+                pct = min(100, int(overall_done * 100 / overall_total))
+            # One speed definition for every path: bytes actually on disk over
+            # elapsed time. yt-dlp's instantaneous speed spikes to absurd values
+            # with concurrent HLS fragments, which is what made the card look
+            # like it was inventing numbers.
+            speed, eta = _rate_metrics(overall_done, overall_total, now - started)
             try:
                 asyncio.run_coroutine_threadsafe(progress({
                     "pct": pct,
                     "downloaded": overall_done,
                     "total": overall_total,
-                    "speed": d.get("speed") or 0,
-                    "eta": d.get("eta") or 0,
+                    "speed": speed,
+                    "eta": eta,
                 }), loop)
             except RuntimeError as exc:
                 logger.debug("Progress hook skipped: %s", exc)
@@ -879,7 +899,9 @@ def _download_direct_sync(
     return None
 
 
-def _download_hls_native(play_url: str, prefix: str, headers: dict | None, timeout: int) -> str | None:
+def _download_hls_native(play_url: str, prefix: str, headers: dict | None, timeout: int,
+                         *, progress=None, loop: asyncio.AbstractEventLoop | None = None,
+                         cancel_check=None) -> str | None:
     """Fast HLS path through yt-dlp's NATIVE multi-fragment downloader.
 
     ffmpeg's own HLS demuxer fetches segments SEQUENTIALLY — one HTTP round-trip
@@ -893,9 +915,14 @@ def _download_hls_native(play_url: str, prefix: str, headers: dict | None, timeo
     ffmpeg stream-copy / re-encode passes.
     """
     Path(TEMP_DIR).mkdir(parents=True, exist_ok=True)
+    if cancel_check is not None:
+        cancel_check()
     unique = os.urandom(6).hex()
     opts = {
-        **_base_opts(),
+        # Same progress + 🛑 hooks as every other yt-dlp download: the native
+        # HLS downloader reports per-fragment bytes, which is EXACT progress
+        # (each fragment carries its own Content-Length).
+        **_base_opts(progress, loop),
         "format": "best",
         "noplaylist": True,
         "merge_output_format": "mp4",
@@ -931,12 +958,167 @@ def _download_hls_native(play_url: str, prefix: str, headers: dict | None, timeo
         return None
 
 
+def _hls_duration_seconds(media_url: str, headers: dict | None = None,
+                          timeout: int = 15) -> float:
+    """Total runtime of an HLS playlist in seconds (0 when it cannot be read).
+
+    This is the ONE honest total an HLS stream can offer: the playlist carries
+    no file size, but the sum of its ``#EXTINF`` segment durations IS the
+    length of the media. It is what every HLS player uses to draw a seek bar,
+    and it lets the status card show a real percentage for platforms that
+    never hand out a Content-Length. A master playlist is followed to its first
+    variant so the segment list is the one actually downloaded.
+    """
+    import requests
+
+    if not media_url or not str(media_url).startswith("http"):
+        return 0.0
+    try:
+        from utils import tls
+        response = tls.get(media_url, headers=headers or {}, timeout=timeout)
+        if response is None or getattr(response, "status_code", 0) not in (200, 206):
+            return 0.0
+        text = response.text or ""
+        if "#EXT-X-STREAM-INF" in text:
+            # master playlist: take the first variant URI and read its segments
+            for line in text.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    variant = line if line.startswith("http") else (
+                        media_url.rsplit("/", 1)[0] + "/" + line)
+                    return _hls_duration_seconds(variant, headers, timeout)
+            return 0.0
+        total = 0.0
+        for line in text.splitlines():
+            if line.startswith("#EXTINF:"):
+                try:
+                    total += float(line.split(":", 1)[1].split(",")[0])
+                except (ValueError, IndexError):
+                    continue
+        return round(total, 2)
+    except Exception as exc:
+        logger.debug("HLS duration probe failed for %s: %s", str(media_url)[:120], exc)
+        return 0.0
+
+
+def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    out_path: str,
+    *,
+    cancel_check=None,
+    progress=None,
+    loop: asyncio.AbstractEventLoop | None = None,
+    timeout: int = 420,
+    duration_s: float = 0.0,
+    poll: float = 0.25,
+) -> bool:
+    """Run an ffmpeg download, reporting the bytes it really wrote and honouring 🛑.
+
+    ffmpeg writes the output file while it downloads, so the size on disk is
+    the honest measure of what has arrived. ``-progress pipe:1`` also gives the
+    media time processed, so when the playlist duration is known the percentage
+    is time-based (exactly how an HLS player computes it) and the total is the
+    extrapolated final size. With no duration the percentage stays unknown and
+    the card shows bytes only — never an invented number.
+
+    Returns True when ffmpeg exited 0. Raises DownloadCancelledError as soon as
+    the user presses 🛑 (the process is killed, not left running).
+    """
+    import threading as _threading
+
+    with _ffmpeg_sem:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        state = {"out_time": 0.0, "size": 0}
+
+        def _reader():
+            try:
+                for raw in proc.stdout or []:
+                    line = raw.strip()
+                    if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                        try:
+                            micros = int(line.split("=", 1)[1] or 0)
+                        except ValueError:
+                            continue
+                        # both keys carry microseconds in current ffmpeg
+                        state["out_time"] = max(0.0, micros / 1_000_000)
+                    elif line.startswith("total_size="):
+                        try:
+                            state["size"] = int(line.split("=", 1)[1] or 0)
+                        except ValueError:
+                            pass
+            except Exception:
+                pass
+
+        reader = _threading.Thread(target=_reader, daemon=True)
+        reader.start()
+        started = time.monotonic()
+        deadline = started + timeout
+        last_report = 0.0
+        try:
+            while proc.poll() is None:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise TimeoutError("ffmpeg download timed out")
+                if cancel_check is not None:
+                    cancel_check()
+                now = time.monotonic()
+                if progress is not None and loop is not None and (now - last_report) >= 0.5:
+                    last_report = now
+                    size = state["size"]
+                    if not size:
+                        try:
+                            size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+                        except OSError:
+                            size = 0
+                    total = 0
+                    pct = 0
+                    if duration_s > 0 and state["out_time"] > 0 and size > 0:
+                        ratio = min(1.0, state["out_time"] / duration_s)
+                        pct = min(99, int(ratio * 100))
+                        total = int(size / max(ratio, 0.01))
+                    speed, eta = _rate_metrics(size, total, now - started)
+                    try:
+                        asyncio.run_coroutine_threadsafe(progress({
+                            "pct": pct,
+                            "downloaded": int(size),
+                            "total": int(total),
+                            "speed": speed,
+                            "eta": eta,
+                        }), loop)
+                    except RuntimeError:
+                        pass
+                time.sleep(poll)
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        return proc.returncode == 0
+
+
 def _ffmpeg_hls_single(
     ffmpeg: str,
     media_url: str,
     out_path: str,
     effective_headers: dict,
     timeout: int,
+    *,
+    cancel_check=None,
+    progress=None,
+    loop: asyncio.AbstractEventLoop | None = None,
+    duration_s: float = 0.0,
 ) -> str | None:
     """Download ONE concrete HLS media URL into ``out_path`` via ffmpeg.
 
@@ -955,32 +1137,39 @@ def _ffmpeg_hls_single(
     for pass_args in passes:
         _safe_remove(out_path)
         try:
-            with _ffmpeg_sem:
-                proc = subprocess.run(
-                    [
-                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                        *header_args,
-                        *_HLS_FFMPEG_FAST_FLAGS,
-                        "-i", media_url,
-                        *pass_args,
-                        out_path,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) >= 2048:
+            ok = _run_ffmpeg_with_progress(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                    "-progress", "pipe:1",
+                    *header_args,
+                    *_HLS_FFMPEG_FAST_FLAGS,
+                    "-i", media_url,
+                    *pass_args,
+                    out_path,
+                ],
+                out_path,
+                cancel_check=cancel_check,
+                progress=progress,
+                loop=loop,
+                timeout=timeout,
+                duration_s=duration_s,
+            )
+            if ok and os.path.exists(out_path) and os.path.getsize(out_path) >= 2048:
                 return out_path
-            logger.debug("HLS download pass failed for %s: %s", str(media_url)[:120], (proc.stderr or "")[-300:])
+            logger.debug("HLS download pass failed for %s", str(media_url)[:120])
+        except DownloadCancelledError:
+            _safe_remove(out_path)
+            raise
         except Exception as exc:
             logger.debug("HLS download pass crashed for %s: %s", str(media_url)[:120], exc)
     _safe_remove(out_path)
     return None
 
 
-def download_hls_mp4(play_url: str, prefix: str = "xdl-hls", headers: dict | None = None, timeout: int = 420) -> str | None:
+def download_hls_mp4(play_url: str, prefix: str = "xdl-hls", headers: dict | None = None,
+                     timeout: int = 420, *, progress=None,
+                     loop: asyncio.AbstractEventLoop | None = None,
+                     cancel_check=None) -> str | None:
     """Download an HLS (.m3u8) stream into a faststart MP4 via ffmpeg.
 
     Generic path for platforms whose direct player asset is an HLS playlist.
@@ -1002,9 +1191,12 @@ def download_hls_mp4(play_url: str, prefix: str = "xdl-hls", headers: dict | Non
     if not ffmpeg:
         return None
 
+    if cancel_check is not None:
+        cancel_check()
     # Fast path: concurrent-fragment native HLS first; the ffmpeg passes below
     # only run when the native downloader can't handle the playlist.
-    native = _download_hls_native(play_url, prefix, headers, timeout)
+    native = _download_hls_native(play_url, prefix, headers, timeout,
+                                  progress=progress, loop=loop, cancel_check=cancel_check)
     if native:
         return native
 
@@ -1030,7 +1222,16 @@ def download_hls_mp4(play_url: str, prefix: str = "xdl-hls", headers: dict | Non
     from services import hls as hlsmod
 
     plans = hlsmod.resolve_hls_targets(play_url, headers=headers, timeout=min(timeout, 60))
+    # One duration probe per download: it is the only honest "total" an HLS
+    # stream has (playlists carry no file size), and it turns the ffmpeg
+    # fallback from "no progress at all" into a real time-based percentage.
+    duration_s = _hls_duration_seconds(
+        (plans[0].video_uri if plans and plans[0].video_uri else play_url),
+        headers=effective_headers,
+    )
     for plan in plans:
+        if cancel_check is not None:
+            cancel_check()
         if plan.kind == "split" and plan.video_uri and plan.audio_uri:
             merged = merge_hls_video_audio(
                 plan.video_uri,
@@ -1038,19 +1239,31 @@ def download_hls_mp4(play_url: str, prefix: str = "xdl-hls", headers: dict | Non
                 prefix=prefix,
                 headers=headers,
                 timeout=timeout,
+                cancel_check=cancel_check,
+                progress=progress,
+                loop=loop,
+                duration_s=duration_s,
             )
             if merged:
                 return merged
             continue
         if plan.video_uri:
-            result = _ffmpeg_hls_single(ffmpeg, plan.video_uri, out_path, effective_headers, timeout)
+            result = _ffmpeg_hls_single(
+                ffmpeg, plan.video_uri, out_path, effective_headers, timeout,
+                cancel_check=cancel_check, progress=progress, loop=loop,
+                duration_s=duration_s,
+            )
             if result:
                 return result
 
     # Legacy raw-URL fallback (unchanged for plain media playlists, or when the
     # resolver could not fetch/parse the playlist): feed the original URL to
     # ffmpeg through the same shared passes.
-    return _ffmpeg_hls_single(ffmpeg, play_url, out_path, effective_headers, timeout)
+    return _ffmpeg_hls_single(
+        ffmpeg, play_url, out_path, effective_headers, timeout,
+        cancel_check=cancel_check, progress=progress, loop=loop,
+        duration_s=duration_s,
+    )
 
 
 def merge_hls_video_audio(
@@ -1059,6 +1272,11 @@ def merge_hls_video_audio(
     prefix: str = "xdl-merge",
     headers: dict | None = None,
     timeout: int = 420,
+    *,
+    cancel_check=None,
+    progress=None,
+    loop: asyncio.AbstractEventLoop | None = None,
+    duration_s: float = 0.0,
 ) -> str | None:
     """Merge a video-only HLS rendition with a separate audio HLS rendition.
 
@@ -1130,26 +1348,30 @@ def merge_hls_video_audio(
     for pass_args in passes:
         _safe_remove(out_path)
         try:
-            with _ffmpeg_sem:
-                proc = subprocess.run(
-                    [
-                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                        *_inputs(),
-                        *pass_args,
-                        out_path,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) >= 2048:
+            ok = _run_ffmpeg_with_progress(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                    "-progress", "pipe:1",
+                    *_inputs(),
+                    *pass_args,
+                    out_path,
+                ],
+                out_path,
+                cancel_check=cancel_check,
+                progress=progress,
+                loop=loop,
+                timeout=timeout,
+                duration_s=duration_s,
+            )
+            if ok and os.path.exists(out_path) and os.path.getsize(out_path) >= 2048:
                 return out_path
             logger.debug(
-                "HLS merge pass failed for %s + %s: %s",
-                str(video_url)[:120], str(audio_url)[:120], (proc.stderr or "")[-300:],
+                "HLS merge pass failed for %s + %s",
+                str(video_url)[:120], str(audio_url)[:120],
             )
+        except DownloadCancelledError:
+            _safe_remove(out_path)
+            raise
         except Exception as exc:
             logger.debug(
                 "HLS merge pass crashed for %s + %s: %s",

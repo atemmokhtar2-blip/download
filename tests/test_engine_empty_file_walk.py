@@ -68,7 +68,8 @@ def test_pinterest_engine_walks_past_dead_hls(monkeypatch):
     next HLS rendition (HLS-only video pins exist on Pinterest)."""
     hits: list[str] = []
 
-    def fake_hls(play_url, out_path):
+    def fake_hls(play_url, out_path, **_kwargs):
+        # HLS downloads now also accept cancel_check / progress / loop
         hits.append(play_url)
         return None if "dead" in play_url else "/tmp/live.mp4"
 

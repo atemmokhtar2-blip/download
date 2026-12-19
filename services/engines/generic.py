@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import partial
+
 from typing import Callable
 
 from services.engines.base import PlatformEngine
@@ -82,6 +84,7 @@ class EmbedFallbackEngine(YtDlpFallbackEngine):
         import asyncio
 
         loop = asyncio.get_running_loop()
+        cancel_check = getattr(progress_callback, "cancel_check", None)
         candidates: list[str] = []
         resolved_url = url
         try:
@@ -100,14 +103,26 @@ class EmbedFallbackEngine(YtDlpFallbackEngine):
             if not candidate.startswith("http") or candidate in seen:
                 continue
             seen.add(candidate)
+            if cancel_check is not None:
+                cancel_check()
             try:
                 if ".m3u8" in candidate:
+                    # HLS gets the same live numbers as a plain file: the native
+                    # downloader reports per-fragment bytes, and the ffmpeg
+                    # fallback reports bytes-on-disk against the playlist
+                    # duration. Either way 🛑 stops it mid-stream.
                     path = await loop.run_in_executor(
                         get_executor(),
-                        downloader.download_hls_mp4,
-                        candidate,
-                        f"xdl-{self.platform_label.lower()}",
-                        dict(self.embed_headers or {}),
+                        partial(
+                            downloader.download_hls_mp4,
+                            candidate,
+                            f"xdl-{self.platform_label.lower()}",
+                            dict(self.embed_headers or {}),
+                            420,
+                            progress=progress_callback,
+                            loop=loop,
+                            cancel_check=cancel_check,
+                        ),
                     )
                 else:
                     path = await loop.run_in_executor(
@@ -120,7 +135,8 @@ class EmbedFallbackEngine(YtDlpFallbackEngine):
                         loop,
                         f"xdl-{self.platform_label.lower()}-{idx}",
                     )
-                path = await downloader.prepare_video_async(path, source=f"{self.name}:direct")
+                path = await downloader.prepare_video_async(
+                    path, source=f"{self.name}:direct", cancel_check=cancel_check)
                 if path:
                     return path
                 download_logger.info("%s direct candidate failed/was silent idx=%s", self.name, idx)
