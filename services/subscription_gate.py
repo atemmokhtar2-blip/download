@@ -119,7 +119,9 @@ async def _verify(bot, user_id: int, channels: list[dict]):
             if not await _check_member(bot, ref, user_id):
                 missing.append(ch)
         except Exception as exc:
-            err = str(exc)[:160]
+            from utils.helpers import log_error, summarize_error
+            log_error(logger, exc, f"subscription check {ref}")
+            err = summarize_error(exc)
             errored.append((ch, err))
             await _alert_owner(bot, ref, err)
     return missing, errored

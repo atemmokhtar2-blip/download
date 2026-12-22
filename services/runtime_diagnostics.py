@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from config.settings import BOT_TOKEN, TEMP_DIR, REDIS_URL, STORAGE_CHANNEL_ID
+from utils.helpers import error_family, log_error, REASONS
 
 
 def _ok(label: str, value: str = "OK") -> dict[str, str]:
@@ -33,7 +34,8 @@ def collect_runtime_diagnostics() -> list[dict[str, str]]:
             c.execute("SELECT 1")
         checks.append(_ok("PostgreSQL", "connected (persistent)"))
     except Exception as exc:
-        checks.append(_fail("PostgreSQL", str(exc)))
+        log_error(__import__("logging").getLogger(__name__), exc, "postgres check")
+        checks.append(_fail("PostgreSQL", REASONS[error_family(exc)]))
 
     temp = Path(TEMP_DIR)
     try:
@@ -43,20 +45,23 @@ def collect_runtime_diagnostics() -> list[dict[str, str]]:
         probe.unlink(missing_ok=True)
         checks.append(_ok("Temp directory", str(temp)))
     except Exception as exc:
-        checks.append(_fail("Temp directory", str(exc)))
+        log_error(__import__("logging").getLogger(__name__), exc, "temp dir check")
+        checks.append(_fail("Temp directory", REASONS[error_family(exc)]))
 
     try:
         import yt_dlp
         checks.append(_ok("yt-dlp", getattr(yt_dlp.version, "__version__", "installed")))
     except Exception as exc:
-        checks.append(_fail("yt-dlp", str(exc)))
+        log_error(__import__("logging").getLogger(__name__), exc, "yt-dlp check")
+        checks.append(_fail("yt-dlp", REASONS[error_family(exc)]))
 
     try:
         from services.content_intelligence import build_content_intelligence
         sample = build_content_intelligence({"media_type": "video", "qualities": [{"label": "720p"}], "platform": "Healthcheck"}, {"duration": 42})
         checks.append(_ok("Content Intelligence", f"score {sample.get('score')}/99"))
     except Exception as exc:
-        checks.append(_fail("Content Intelligence", str(exc)))
+        log_error(__import__("logging").getLogger(__name__), exc, "content intelligence check")
+        checks.append(_fail("Content Intelligence", REASONS[error_family(exc)]))
 
     checks.append(_ok("Redis", "configured") if REDIS_URL else _warn("Redis", "not configured; in-memory rate limits active"))
     checks.append(_ok("Media Vault", "configured") if STORAGE_CHANNEL_ID else _warn("Media Vault", "not configured; Telegram file_id cache only"))
