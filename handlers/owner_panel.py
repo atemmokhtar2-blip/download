@@ -18,6 +18,7 @@ Design contract (implemented exactly as specified):
 Callback namespace: ``own_*`` (registered before the generic admin handler).
 """
 
+
 from __future__ import annotations
 
 import asyncio
@@ -37,6 +38,17 @@ from middlewares.auth import is_owner, is_admin
 from utils.button_text import inline_button
 from utils.telegram_safe import safe_edit, safe_answer
 from config.settings import OWNER_ID, ADMIN_IDS, TEMP_DIR
+
+
+def _safe_reason(error) -> str:
+    """A short Arabic sentence for the owner; the detail goes to the log."""
+    try:
+        from utils.helpers import log_error, summarize_error
+        log_error(__import__("logging").getLogger(__name__), error, "owner panel")
+        return summarize_error(error)
+    except Exception:
+        return "حصل خطأ مؤقت عندنا."
+
 from database.admin_audit import log_admin_action, get_admin_audit, get_admin_audit_stats
 from database.users import (
     get_user, get_total_users, get_new_users_today, get_new_users_week,
@@ -1569,7 +1581,7 @@ async def _sub_test(context, query):
             all_ok = False
             lines.append(
                 f"🚫 <code>{escape(ref)}</code> — فشل فحص البوت/العضوية: "
-                f"<code>{escape(str(exc)[:110])}</code>")
+                f"<code>{escape(_safe_reason(exc))}</code>")
 
     lines.append(
         "\n💡 <b>قراءة النتيجة:</b>\n"
@@ -2666,7 +2678,7 @@ async def owner_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except Exception as exc:
             await update.message.reply_text(
                 "⚠️ تعذّر الوصول للقناة — تأكد أن البوت عضو/مشرف فيها والرابط صحيح.\n"
-                f"<code>{escape(str(exc)[:120])}</code>",
+                f"<code>{escape(_safe_reason(exc))}</code>",
                 parse_mode="HTML", reply_markup=_kb(_back("own_sub", "🔙 إلغاء")))
             return True
         sub_db.add_channel(0, ref, title, invite, added_by=uid)
