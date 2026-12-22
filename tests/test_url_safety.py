@@ -70,15 +70,17 @@ def test_userinfo_and_nonhttp_blocked() -> None:
     assert not ok and reason in {"scheme", "invalid"}
 
 
-def test_summarize_error_redacts_tokens_and_url_credentials() -> None:
+def test_summarize_error_never_echoes_the_raw_text() -> None:
+    """The user gets a short Arabic sentence; the detail goes to the log."""
     text = summarize_error(
         "Failed with token 1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv "
         "and https://user:secret@example.com/x"
     )
     assert "1234567890" not in text
     assert "user:secret" not in text
-    assert "<token-redacted>" in text
-    assert "<user-redacted>" in text
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in text
+    assert "example.com" not in text
+    assert text.strip()
 
 
 if __name__ == "__main__":

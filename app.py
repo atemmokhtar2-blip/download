@@ -295,7 +295,12 @@ def start_bot():
         main()
     except Exception as e:
         BOT_HEALTH["status"] = "error"
-        BOT_HEALTH["last_error"] = str(e)
+        try:
+            from utils.helpers import log_error, summarize_error
+            log_error(logger, e, "bot thread")
+            BOT_HEALTH["last_error"] = summarize_error(e)
+        except Exception:
+            BOT_HEALTH["last_error"] = "حصل خطأ مؤقت عندنا. جرّب تاني."
         logger.error(f"CRITICAL ERROR IN BOT THREAD: {e}", exc_info=True)
     finally:
         loop.close()
